@@ -20,7 +20,7 @@ function card(user,left,reset,at=BASE,week=80){
 }
 const dirs=[],stores=[]
 function dir(){ const d=mkdtempSync(join(tmpdir(),'magpie-queue-test-'));dirs.push(d);return d }
-afterEach(()=>{active.current=null;for(const s of stores.splice(0))s.close();for(const d of dirs.splice(0))rmSync(d,{recursive:true,force:true})})
+afterEach(()=>{active.current=null;delete globalThis[Symbol.for('magpie.codex.mail.v1')];for(const s of stores.splice(0))s.close();for(const d of dirs.splice(0))rmSync(d,{recursive:true,force:true})})
 function fixture() {
   const path=dir(), store=new Store(path), sent=[], threads=new Map(), events=new Map()
   stores.push(store)
@@ -30,6 +30,19 @@ function fixture() {
       const s=threads.get(p.threadId)
       if(method==='thread/turns/list')return {data:[{id:s.turn,status:s.status==='done'?'completed':s.status,error:err}]}
       if(method==='thread/resume' && f.busy)throw rpcError(method,{code:-32600,message:'thread '+p.threadId+' already has an active writer'})
+      if(method==='thread/queue/list')return {data:[...f.native]}
+      if(method==='thread/queue/add'){
+        const item={id:randomUUID(),clientUserMessageId:p.clientUserMessageId,input:p.input}
+        f.native.push(item);f.adds++
+        if(f.lostAck)throw Error('lost acknowledgement')
+        return {queuedSubmission:item}
+      }
+      if(method==='thread/queue/delete'){
+        const index=f.native.findIndex(x=>x.id===p.queuedSubmissionId)
+        if(index<0)return {deleted:false}
+        f.native.splice(index,1)
+        return {deleted:true}
+      }
       if(method==='thread/resume')return {thread:{id:p.threadId},modelProvider:'openai',model:s.model}
       if(method==='thread/start')return {thread:{id:randomUUID()},modelProvider:'openai'}
       if(method==='turn/start') {
@@ -119,6 +132,62 @@ test('unknown refusals and ambiguous sends must never be retried as writer conte
   expect(rpcError('thread/resume',error).code).toBe('CODEX_WRITER_BUSY')
   for(const method of ['turn/start','thread/start','thread/turns/list'])expect(rpcError(method,error).code).toBeUndefined()
   expect(rpcError('thread/resume',{...error,message:'unsupported'}).code).toBeUndefined()
+})
+
+function nativeMail(){
+  const f=fixture(),thread=randomUUID(),turn=randomUUID()
+  f.busy=true;f.native=[];f.adds=0
+  f.mail=globalThis[Symbol.for('magpie.codex.mail.v1')]={s:{replyScope:'a'},user:{},repliesOn:()=>true,desktopOn:()=>true}
+  f.session={id:thread,main:true,cwd:f.path,turn,status:'done',provider:'openai'}
+  f.threads.set(thread,f.session)
+  f.q.mailFollowup(thread,turn,'user reply','unique','a',BASE+H)
+  return f
+}
+test('an open owner receives a single native input, restart waits for its exact client ID',async()=>{
+  for(const lost of [false,true]){
+    const f=nativeMail()
+    f.lostAck=lost
+    await f.tick()
+    expect(f.native[0].input[0].text).toBe('user reply')
+    expect(f.q.s.jobs[0].state).toBe('submitted')
+    f.setup();f.now+=20000;await f.tick()
+    const j=f.q.s.jobs[0]
+    expect(j.state).toBe('submitted')
+    const item=f.native.shift()
+    expect(item.clientUserMessageId).toBe(j.id)
+    Object.assign(f.session,{turn:randomUUID(),userClientId:item.clientUserMessageId,status:'active',started:f.now})
+    f.q.observe(j.thread);await f.tick()
+    expect(j.state).toBe('watch')
+    expect(j.text).toBeUndefined()
+    f.session.status='done';f.now+=6000;await f.tick()
+    expect(f.q.mailStatus('unique',j.thread,j.turn).state).toBe('done')
+    expect(f.adds).toBe(1);expect(f.sent).toHaveLength(0)
+  }
+})
+test('cancel, disable, timeout and unrelated turn only withdraw this pending input',async()=>{
+  for(const mode of ['cancel','disable','conflict','timeout','missing']){
+    const f=nativeMail();await f.tick()
+    const j=f.q.s.jobs[0]
+    const other={clientUserMessageId:randomUUID(),id:randomUUID()}
+    f.native.unshift(other)
+    if(mode==='cancel')await f.q.cancel(j.id)
+    if(mode==='disable')f.mail.desktopOn=()=>false
+    if(mode==='conflict')Object.assign(f.session,{turn:randomUUID(),userClientId:randomUUID()})
+    if(mode==='missing')f.native.pop()
+    f.now+=91000;await f.tick()
+    expect(f.native).toEqual([other])
+    expect(j.state).toBe(mode==='timeout'?'queued':mode==='missing'?'review':'cancelled')
+    f.now+=60000;await f.tick()
+    expect(f.adds).toBe(1)
+    expect(f.sent).toHaveLength(0)
+  }
+})
+test('native delivery never jumps an existing queued desktop message',async()=>{
+  const f=nativeMail()
+  f.native.push({id:randomUUID(),clientUserMessageId:randomUUID()})
+  await f.tick()
+  expect(f.adds).toBe(0)
+  expect(f.q.s.jobs[0].state).toBe('queued')
 })
 
 test('only explicit usage failures or corroborated 429s count',()=>{

@@ -1,7 +1,7 @@
 const $ = id=>document.getElementById(id)
 document.documentElement.classList.toggle('dark', new URLSearchParams(location.search).get('theme')==='dark')
 const key = document.querySelector('meta[name=instance]').content
-const labels = {watch:'跟踪中',queued:'等待启动',waiting:'等待刷新',starting:'核对会话',running:'执行中',stopping:'正在停止',review:'需检查',skipped:'已跳过',cancelled:'已取消',done:'已完成'}
+const labels = {watch:'跟踪中',queued:'等待启动',submitted:'待桌面确认',waiting:'等待刷新',starting:'核对会话',running:'执行中',stopping:'正在停止',review:'需检查',skipped:'已跳过',cancelled:'已取消',done:'已完成'}
 let current, mode, promptError='', busy=false
 const date = n=>n?new Date(n).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}):'—'
 function element(tag,text,css='') {
@@ -22,7 +22,7 @@ function render(s) {
   $('parallel').value=String(s.parallel)
   $('accounts').textContent=s.accounts.length
   $('empty').textContent=s.empty??'—'
-  $('pending').textContent=s.jobs.filter(j=>['waiting','queued'].includes(j.state)).length
+  $('pending').textContent=s.jobs.filter(j=>['waiting','queued','submitted'].includes(j.state)).length
   $('running').textContent=s.jobs.filter(j=>['running','starting','stopping'].includes(j.state)).length+' / '+s.parallel
   $('read').textContent='更新于 '+date(s.at)+' · '+(s.ready??0)+' 个账号显示有余量'
   $('last').textContent=s.lastHook?'最近收到主会话请求 '+date(s.lastHook):'等待本机 Codex 请求'
@@ -40,8 +40,8 @@ function render(s) {
     if(j.thread) body.append(element('div',j.thread,'info'))
     body.append(element('div',j.note+(j.next?' · 预计复查 '+date(j.next):'')+(j.attempts?' · 已续跑 '+j.attempts+' 次':''),'muted'))
     row.append(body)
-    if(['waiting','watch','queued','starting','running'].includes(j.state)) {
-      const btn=element('button',j.state==='running'?'停止执行':j.state==='watch'?'取消跟踪':'取消排队')
+    if(['waiting','watch','queued','starting','running','submitted'].includes(j.state)) {
+      const btn=element('button',j.state==='running'?'停止执行':j.state==='watch'?'取消跟踪':j.state==='submitted'?'尝试撤回':'取消排队')
       btn.onclick=()=>api('cancel',{id:j.id})
       row.append(btn)
     }
