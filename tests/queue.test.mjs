@@ -1,0 +1,235 @@
+import {test,expect,afterEach} from 'bun:test'
+import {join} from 'node:path'
+import {tmpdir} from 'node:os'
+import {mkdtempSync,rmSync,writeFileSync,appendFileSync} from 'node:fs'
+import {randomUUID} from 'node:crypto'
+import {Store} from '../lib/store.mjs'
+import {Queue} from '../lib/queue.mjs'
+import {rpcError} from '../lib/codex.mjs'
+import {quotaError,summarize,plan,released} from '../lib/quota.mjs'
+import {snapshot,routed,lastRouteLimited} from '../lib/desktop.mjs'
+import {onRequest} from '../observe.hooks.mjs'
+import {active} from '../lib/runtime.mjs'
+
+const BASE=Date.parse('2026-01-02T01:00:00Z'), H=3600000
+const iso=t=>new Date(t).toISOString()
+const err={codexErrorInfo:'usageLimitExceeded',message:'The usage limit has been reached'}
+function card(user,left,reset,at=BASE,week=80){
+  return {user,readAt:iso(at),provider:'codex',windows:[{name:'5 hours',remaining:left,resetsAt:iso(reset)},
+    {name:'7 days',remaining:week,resetsAt:iso(BASE+80*H)}]}
+}
+const dirs=[],stores=[]
+function dir(){ const d=mkdtempSync(join(tmpdir(),'magpie-queue-test-'));dirs.push(d);return d }
+afterEach(()=>{active.current=null;for(const s of stores.splice(0))s.close();for(const d of dirs.splice(0))rmSync(d,{recursive:true,force:true})})
+function fixture() {
+  const path=dir(), store=new Store(path), sent=[], threads=new Map(), events=new Map()
+  stores.push(store)
+  const f={store,path,sent,threads,now:BASE,cards:[card('locked',20,BASE+2*H),card('pool',0,BASE+H)]}
+  const api={now:()=>f.now,locate:id=>id,snapshot:id=>threads.get(id),provider:()=> 'openai',file:()=> 'codex',
+    quota:async()=>summarize(f.cards,f.now),rpc:(file,event)=>({init:async()=>{},close:()=>{},call:async(method,p)=>{
+      const s=threads.get(p.threadId)
+      if(method==='thread/turns/list')return {data:[{id:s.turn,status:s.status==='done'?'completed':s.status,error:err}]}
+      if(method==='thread/resume' && f.busy)throw rpcError(method,{code:-32600,message:'thread '+p.threadId+' already has an active writer'})
+      if(method==='thread/resume')return {thread:{id:p.threadId},modelProvider:'openai',model:s.model}
+      if(method==='thread/start')return {thread:{id:randomUUID()},modelProvider:'openai'}
+      if(method==='turn/start') {
+        sent.push(p)
+        const turn={id:randomUUID()}
+        events.set(p.threadId,{event,turn});event('turn/started',{threadId:p.threadId,turn})
+        return {turn}
+      }
+      if(method==='turn/interrupt')return f.finish(p.threadId,'interrupted')
+      throw Error(method)
+    }})}
+  f.finish=(threadId,status='completed')=>{
+    const {event,turn}=events.get(threadId)
+    const s=threads.get(threadId)
+    if(s) Object.assign(s,{status,turn:turn.id,kind:'usage',finished:f.now})
+    event('turn/completed',{threadId,turn:{...turn,status,error:status==='failed'?err:null}})
+  }
+  f.setup=()=>f.q=new Queue(store,3425,api);f.setup()
+  f.add=(state='failed')=>{
+    const id=randomUUID()
+    threads.set(id,{id,main:true,cwd:path,turn:randomUUID(),status:state,provider:'openai',kind:state==='failed'?'usage':null,finished:f.now,started:f.now-1000,model:'my-pool/model'})
+    f.q.attach(id);return id
+  }
+  f.tick=async()=>{await f.q.tick();await Bun.sleep(1)}
+  f.refresh=()=>{f.now+=H+20000; f.cards=[card('locked',20,f.now+2*H,f.now),card('pool',100,f.now+5*H,f.now)]; f.q.nextPoll=0}
+  return f
+}
+
+test('pending email instructions expire on settings changes, repeat receipts do not enqueue twice',async()=>{
+  const f=fixture(),thread=randomUUID(),turn=randomUUID()
+  const key=Symbol.for('magpie.codex.mail.v1')
+  const bridge=globalThis[key]={s:{replyScope:'one'},repliesOn:()=>true}
+  try {
+    f.threads.set(thread,{id:thread,main:true,cwd:f.path,turn,status:'done',provider:'openai'})
+    const reply=()=>f.q.mailFollowup(thread,turn,'next','receipt','one',f.now+H)
+    expect(reply()).toBe('queued')
+    expect(reply()).toBe('queued')
+    expect(f.q.s.jobs).toHaveLength(1)
+    bridge.s.replyScope='two'
+    await f.tick()
+    expect(f.q.s.jobs[0].state).toBe('skipped')
+    expect(f.q.s.jobs[0].text).toBeUndefined()
+    expect(f.sent).toHaveLength(0)
+  }finally{delete globalThis[key]}
+})
+
+test('writer lock defers only resume and survives restart, new turns and expiry prevent replay',async()=>{
+  const key=Symbol.for('magpie.codex.mail.v1')
+  globalThis[key]={s:{replyScope:'test'},repliesOn:()=>true}
+  try{
+    for(const mode of ['retry','manual','expire','cancel']){
+      const f=fixture(),thread=randomUUID(),turn=randomUUID()
+      f.threads.set(thread,{id:thread,main:true,cwd:f.path,turn,status:'done',provider:'openai'})
+      f.busy=true
+      f.q.mailFollowup(thread,turn,'once','receipt','test',BASE+H)
+      await f.tick()
+      expect(f.q.mailStatus('receipt',thread,turn).state).toBe('busy')
+      expect(f.q.view().jobs[0].next).toBe(BASE+30000)
+      f.setup()
+      f.busy=false
+      f.now+=25000
+      await f.tick()
+      expect(f.sent).toHaveLength(0)
+      const j=f.q.s.jobs[0]
+      expect(j.text).toBe('once')
+      if(mode==='manual'){
+        Object.assign(f.threads.get(thread),{turn:randomUUID(),status:'active'})
+        f.q.observe(thread)
+      }
+      if(mode==='expire')f.now+=H
+      if(mode==='cancel')await f.q.cancel(j.id)
+      f.now+=6000
+      await f.tick();await f.tick()
+      expect(j.text).toBeUndefined()
+      expect(f.sent).toHaveLength(mode==='retry'?1:0)
+      if(mode==='retry'){
+        expect(f.sent[0].input[0].text).toBe('once')
+        f.finish(thread)
+        expect(f.q.mailStatus('receipt',thread,turn).state).toBe('done')
+      }
+    }
+  }finally{delete globalThis[key]}
+})
+
+test('unknown refusals and ambiguous sends must never be retried as writer contention',()=>{
+  const error={code:-32600,message:'thread x already has an active writer'}
+  expect(rpcError('thread/resume',error).code).toBe('CODEX_WRITER_BUSY')
+  for(const method of ['turn/start','thread/start','thread/turns/list'])expect(rpcError(method,error).code).toBeUndefined()
+  expect(rpcError('thread/resume',{...error,message:'unsupported'}).code).toBeUndefined()
+})
+
+test('only explicit usage failures or corroborated 429s count',()=>{
+  for(const code of ['serverOverloaded','server_overloaded','unauthorized','sessionBudgetExceeded','contextWindowExceeded','apiKeySpendLimitExceeded'])
+    expect(quotaError({codexErrorInfo:code,message:'429'})).toBeNull()
+  expect(quotaError({message:'429 tokens per minute'})).toBeNull()
+  expect(quotaError({message:'ChatGPT: The usage limit has been reached'})).toBe('usage')
+  expect(quotaError({codex_error_info:'usage_limit_exceeded'})).toBe('usage')
+  expect(quotaError({codexErrorInfo:'rateLimitExceeded'})).toBe('rate')
+  expect(quotaError({message:'用量已满'})).toBe('usage')
+})
+test('stale, signed-out, disabled, erroneous or weekly-exhausted cards do not release a task',()=>{
+  const pool=card('a',0,BASE+H)
+  const job={barriers:plan(summarize([pool],BASE),BASE,'usage')}
+  const now=BASE+H+20000
+  const fresh=card('a',99,BASE+6*H,now)
+  for(const c of [pool,{...fresh,status:'banned'},{...fresh,disabled:true},{...fresh,error:'blocked'},{...fresh,readAt:iso(BASE)},card('a',50,BASE+6*H,now,0),card('other',50,BASE+6*H,now)]) {
+    expect(released(job,summarize({data:[c]},now),now)).toBeFalse()
+  }
+  expect(released(job,summarize([fresh],now),now)).toBeTrue()
+  expect(summarize({},now).ready).toBe(0)
+  expect(plan(summarize([card('b',0,BASE+H,BASE,0)],BASE),BASE,'usage')[0].reset).toBe(BASE+80*H)
+})
+test('ignores a phantom balance and resumes exactly once on a real window change',async()=>{
+  const f=fixture(), id=f.add();await f.tick();await f.tick();expect(f.sent).toHaveLength(0)
+  f.setup();await f.tick();expect(f.sent).toHaveLength(0)
+  f.now+=H+20000;f.cards=[card('locked',20,BASE+2*H,f.now)];await f.tick();expect(f.sent).toHaveLength(0)
+  f.cards.push(card('pool',80,f.now+5*H,f.now));f.q.nextPoll=0;await f.tick();expect(f.sent).toHaveLength(1)
+  expect(f.sent[0].threadId).toBe(id);expect(f.sent[0].input[0].text).toContain('继续')
+  await f.tick();f.finish(id);await f.tick();expect(f.q.s.jobs[0].state).toBe('done');expect(f.sent).toHaveLength(1)
+})
+test('gateway observes only local main sessions without mutating or persisting messages',async()=>{
+  const f=fixture(),id=f.add('active');f.q.s.jobs=[];active.current=f.q
+  const ctx={session:id,agent:'codex',origin:'local'}
+  for(const extra of [{agent:'other'},{kind:'subagent'},{origin:'remote'},{origin:'gateway-key'},{origin:undefined},{session:'../x'}]) onRequest({},{...ctx,...extra})
+  expect(f.q.incoming.size).toBe(0)
+  const body={input:'PRIVATE'};expect(onRequest(body,ctx)).toBeUndefined();onRequest(body,ctx)
+  expect(f.q.incoming.size).toBe(1);await f.tick();expect(f.q.s.jobs[0].state).toBe('watch')
+  expect(body).toEqual({input:'PRIVATE'});expect(JSON.stringify(f.store.load())).not.toContain('PRIVATE')
+  Object.assign(f.threads.get(id),{status:'failed',kind:'usage'});f.now+=6000;await f.tick();expect(f.q.s.jobs[0].state).toBe('waiting')
+})
+test('pause, explicit cancel, newer desktop turn and aborted task all block dispatch',async()=>{
+  const f=fixture();f.add();const b=f.add(),c=f.add();await f.tick();f.q.set(false,2);f.refresh();await f.tick();expect(f.sent.length).toBe(0)
+  await f.q.cancel(f.q.s.jobs[0].id);f.threads.get(b).turn=randomUUID();f.threads.get(c).status='stopped'
+  f.q.set(true,2);f.now+=22000;await f.tick();expect(f.sent.length).toBe(0)
+  expect(f.q.s.jobs.map(x=>x.state)).toEqual(['cancelled','skipped','skipped'])
+})
+test('concurrency ceiling and 15-second spacing survive simultaneous resets',async()=>{
+  const f=fixture(),id=f.add();f.add();f.add();await f.tick();f.refresh();await f.tick();await f.tick();expect(f.sent.length).toBe(1)
+  f.now+=16000;await f.tick();expect(f.sent.length).toBe(2);f.now+=16000;await f.tick();expect(f.sent.length).toBe(2)
+  f.finish(id);await f.tick();expect(f.sent.length).toBe(3)
+})
+test('plugin tasks wait before their first send and do not replay after a crash',async()=>{
+  const f=fixture();f.cards.shift();f.q.newTask(f.path,'example');await f.tick();expect(f.sent.length).toBe(0)
+  f.refresh();await f.tick();expect(f.sent[0].input[0].text).toBe('example');expect(JSON.stringify(f.store.load())).not.toContain('example')
+  f.setup();f.now+=16000;await f.tick();expect(f.q.s.jobs[0].state).toBe('review');expect(f.sent.length).toBe(1)
+})
+test('three unproductive quota retries stop the thread',async()=>{
+  const f=fixture(),id=f.add();await f.tick()
+  for(let i=0;i<3;i++){
+    f.refresh();await f.tick();expect(f.sent.length).toBe(i+1)
+    f.cards=[card('pool',0,f.now+H,f.now)];f.q.q=null;f.finish(id,'failed');await f.tick()
+  }
+  expect(f.q.s.jobs[0].state).toBe('review');f.refresh();await f.tick();expect(f.sent.length).toBe(3)
+})
+test('incremental rollout parser ignores quoted errors, partial writes and user interruptions',()=>{
+  const file=join(dir(),'roll.jsonl'),id=randomUUID(),turn_id=randomUUID()
+  const line=(type,payload)=>JSON.stringify({type,timestamp:iso(BASE),payload})+'\n'
+  writeFileSync(file,line('session_meta',{id,source:'vscode',cwd:'D:/x',model_provider:'openai'})+line('event_msg',{type:'task_started',turn_id})+line('response_item',{type:'message',text:'usage_limit_exceeded'}))
+  let s=snapshot(file);expect(s.status).toBe('active')
+  const final=line('event_msg',{type:'task_complete',turn_id,error:{codex_error_info:'usage_limit_exceeded'}})
+  appendFileSync(file,final.slice(0,45));s=snapshot(file,s);expect(s.partial).toBeTrue()
+  appendFileSync(file,final.slice(45));s=snapshot(file,s);expect(s.kind).toBe('usage')
+  appendFileSync(file,line('event_msg',{type:'turn_aborted',turn_id}));expect(snapshot(file,s).status).toBe('stopped')
+})
+test('route must be the local Magpie gateway',()=>{
+  const d=dir();writeFileSync(join(d,'config.toml'),'openai_base_url="http://127.0.0.1:3425/backend-api/codex"')
+  expect(routed(3425,d)).toBe('openai');expect(routed(3000,d)).toBeNull()
+})
+
+test('mixed overload is eligible only with a quota failure on the same final route',()=>{
+  const f=fixture(),id=randomUUID(),file=join(f.path,'usage.jsonl')
+  const add=(route_id,status,extra={})=>appendFileSync(file,JSON.stringify({agent:'codex',session:id,provider:'codex',t:iso(BASE-1500),ms:1300,route_id,status,...extra})+'\n')
+  const check=()=>lastRouteLimited(file,id,BASE-6000,BASE)
+  add(1,529);expect(check()).toBeFalse()
+  add(1,429,{err_type:'usage_limit_reached',handed_on:true})
+  add(1,529);expect(check()).toBeTrue()
+  add(2,200,{session:randomUUID()});expect(check()).toBeTrue()
+  add(3,529);expect(check()).toBeFalse()
+  add(3,429,{err_type:'usage_limit_reached'});add(3,200);expect(check()).toBeFalse()
+  expect(lastRouteLimited(file,id,BASE+20000,BASE+26000)).toBeFalse()
+})
+test('a new desktop request supersedes the pending job and is itself tracked',async()=>{
+  const f=fixture(),id=f.add();await f.tick()
+  f.now+=5000;Object.assign(f.threads.get(id),{status:'active',turn:randomUUID(),kind:null,started:f.now})
+  f.q.observe(id);await f.tick();f.refresh();await f.tick()
+  expect(f.sent).toHaveLength(0);expect(f.q.s.jobs.map(j=>j.state)).toEqual(['skipped','watch'])
+})
+test('quota failure with only phantom positive cards still waits for a fresh window',async()=>{
+  const f=fixture();f.cards=[card('a',93,BASE+H)];f.add();await f.tick()
+  f.now+=20000;await f.tick();expect(f.sent).toHaveLength(0)
+  f.now+=H;f.cards=[card('a',93,BASE+H,f.now)];await f.tick();expect(f.sent).toHaveLength(0)
+  f.now+=61000;f.cards=[card('a',95,BASE+6*H,f.now)];await f.tick();expect(f.sent).toHaveLength(1)
+})
+test('a failed quota fetch never grants an automatic retry',async()=>{
+  const f=fixture();f.add();await f.tick();f.refresh()
+  f.q.api.quota=async()=>{throw new Error('offline')};await f.tick()
+  expect(f.sent).toHaveLength(0);expect(f.q.s.jobs[0].state).toBe('waiting');expect(f.q.issue).toBeTruthy()
+})
+test('stop interrupts only the background turn, no requeue',async()=>{
+  const f=fixture();f.q.newTask(f.path,'a');await f.tick();await f.q.cancel(f.q.s.jobs[0].id)
+  expect(f.q.s.jobs[0].state).toBe('cancelled');expect(f.q.live.size).toBe(0)
+  f.refresh();await f.tick();expect(f.sent).toHaveLength(1)
+})

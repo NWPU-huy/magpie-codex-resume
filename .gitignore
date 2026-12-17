@@ -1,0 +1,24 @@
+# Runtime data and local settings
+.env
+.env.*
+*.bin
+*.db
+*.sqlite*
+*.log
+*.jsonl
+*.pem
+*.key
+*.pfx
+*.toml
+auth.json
+credentials*.json
+*.local.*
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.zip
