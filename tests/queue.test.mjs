@@ -1,13 +1,13 @@
 import {test,expect,afterEach} from 'bun:test'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
-import {mkdtempSync,rmSync,writeFileSync,appendFileSync} from 'node:fs'
+import {mkdtempSync,mkdirSync,rmSync,writeFileSync,appendFileSync,realpathSync} from 'node:fs'
 import {randomUUID} from 'node:crypto'
 import {Store} from '../lib/store.mjs'
 import {Queue} from '../lib/queue.mjs'
 import {rpcError} from '../lib/codex.mjs'
 import {quotaError,summarize,plan,released} from '../lib/quota.mjs'
-import {snapshot,routed,lastRouteLimited} from '../lib/desktop.mjs'
+import {snapshot,routed,lastRouteLimited,locate} from '../lib/desktop.mjs'
 import {onRequest} from '../observe.hooks.mjs'
 import {active} from '../lib/runtime.mjs'
 import {Database} from 'bun:sqlite'
@@ -331,6 +331,28 @@ test('incremental rollout parser ignores quoted errors, partial writes and user 
   appendFileSync(file,final.slice(0,45));s=snapshot(file,s);expect(s.partial).toBeTrue()
   appendFileSync(file,final.slice(45));s=snapshot(file,s);expect(s.kind).toBe('usage')
   appendFileSync(file,line('event_msg',{type:'turn_aborted',turn_id}));expect(snapshot(file,s).status).toBe('stopped')
+})
+test('uses current Codex rollout after rotation and resets the cached offset',()=>{
+  const root=dir(),id=randomUUID(),oldTurn=randomUUID(),newTurn=randomUUID(),folder=join(root,'sessions','2026','12','18')
+  mkdirSync(folder,{recursive:true})
+  const old=join(folder,'rollout-2026-12-18T00-00-00-'+id+'.jsonl')
+  const next=join(folder,'rollout-2026-12-18T01-00-00-'+id+'_'+randomUUID()+'.jsonl')
+  const line=(type,payload)=>JSON.stringify({type,timestamp:iso(BASE),payload})+'\n'
+  const session=line('session_meta',{id,source:'vscode',cwd:root,model_provider:'openai'})
+  writeFileSync(old,session+line('event_msg',{type:'task_started',turn_id:oldTurn})+line('event_msg',{type:'turn_aborted',turn_id:oldTurn}))
+  writeFileSync(next,session+line('event_msg',{type:'task_started',turn_id:newTurn})+line('event_msg',{type:'task_complete',turn_id:newTurn,error:err}))
+  const db=new Database(join(root,'state_5.sqlite'),{create:true})
+  try{
+    db.exec('CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,archived INTEGER)')
+    db.query('INSERT INTO threads VALUES(?,?,?)').run(id,old,0)
+    const prior=snapshot(locate(id,root));expect(prior.status).toBe('stopped')
+    db.query('UPDATE threads SET rollout_path=?').run(next)
+    expect(locate(id,root)).toBe(realpathSync.native(next))
+    const current=snapshot(locate(id,root),prior)
+    expect(current.status).toBe('failed');expect(current.turn).toBe(newTurn);expect(current.kind).toBe('usage')
+    db.query('UPDATE threads SET archived=1').run()
+    expect(locate(id,root)).toBeNull()
+  }finally{db.close()}
 })
 test('route must be the local Magpie gateway',()=>{
   const d=dir();writeFileSync(join(d,'config.toml'),'openai_base_url="http://127.0.0.1:3425/backend-api/codex"')
