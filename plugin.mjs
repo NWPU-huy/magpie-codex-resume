@@ -4,6 +4,8 @@ import {randomBytes} from 'node:crypto'
 import {active} from './lib/runtime.mjs'
 import {Queue} from './lib/queue.mjs'
 import {Store} from './lib/store.mjs'
+import {threadLabel} from './lib/title.mjs'
+import {UUID} from './lib/desktop.mjs'
 
 const assets = new Map([['/',['dashboard.html','text/html']],['/app.js',['app.js','text/javascript']],['/style.css',['style.css','text/css']]])
 const session=randomBytes(24).toString('hex')
@@ -18,6 +20,14 @@ function serve(port) {
       const origin=req.headers.get('origin')
       const headers={'Cache-Control':'no-store','Content-Security-Policy':policy,'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'}
       if(req.headers.get('host')!==authority || (origin && origin!=='null' && origin!=='http://'+authority)) return new Response(null,{status:403})
+      if (origin==='null') Object.assign(headers,{'Access-Control-Allow-Origin':'null','Access-Control-Allow-Headers':'Content-Type, X-Resume-UI','Access-Control-Allow-Methods':'GET, POST'})
+      if (req.method==='GET' && path==='/name') {
+        const u=new URL(req.url),thread=u.searchParams.get('thread'),cwd=u.searchParams.get('cwd')
+        if(req.headers.get('X-Resume-UI')!==session || !thread || !UUID.test(thread) || thread.length>64 || cwd.length>1024)
+          return new Response(null,{status:403,headers})
+        const name=threadLabel(thread,cwd)
+        return Response.json({name},{headers:{...headers,'Content-Type':'application/json'}})
+      }
       if (req.method==='GET' && assets.has(path)) {
         const [file,mime]=assets.get(path)
         const data=readFileSync(join(import.meta.dir,'page',file),'utf8').replace('__INSTANCE__',session)
@@ -25,14 +35,13 @@ function serve(port) {
       }
       // A sandboxed Magpie iframe has an opaque origin. Only the loaded UI
       // receives the random instance value, and every API call must present it.
-      if (origin==='null') Object.assign(headers,{'Access-Control-Allow-Origin':'null','Access-Control-Allow-Headers':'Content-Type, X-Resume-UI','Access-Control-Allow-Methods':'POST'})
       if (req.method==='OPTIONS') return new Response(null,{status:204,headers})
       if (req.method!=='POST' || req.headers.get('X-Resume-UI')!==session || req.headers.get('content-type')!=='application/json') return new Response(null,{status:403,headers})
       try {
         const p=await req.json()
         switch(path) {
           case '/status': break
-          case '/settings': queue.set(p.enabled,p.parallel); break
+          case '/settings': queue.set(p.enabled,p.parallel,p.desktopResume); break
           case '/create': queue.newTask(p.cwd,p.text); break
           case '/attach': queue.attach(p.thread); break
           case '/cancel': await queue.cancel(p.id); break

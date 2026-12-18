@@ -2,7 +2,7 @@ const $ = id=>document.getElementById(id)
 document.documentElement.classList.toggle('dark', new URLSearchParams(location.search).get('theme')==='dark')
 const key = document.querySelector('meta[name=instance]').content
 const labels = {watch:'跟踪中',queued:'等待启动',submitted:'待桌面确认',waiting:'等待刷新',starting:'核对会话',running:'执行中',stopping:'正在停止',review:'需检查',skipped:'已跳过',cancelled:'已取消',done:'已完成'}
-let current, mode, promptError='', busy=false
+let current, mode, promptError='', busy=false, saving=false, names=new Map()
 const date = n=>n?new Date(n).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}):'—'
 function element(tag,text,css='') {
   const el=document.createElement(tag)
@@ -20,6 +20,8 @@ function render(s) {
   $('toggle').textContent=s.enabled?'暂停自动发送':'开启自动发送'
   $('toggle').className=s.enabled?'':'primary'
   $('parallel').value=String(s.parallel)
+  $('desktop').checked=s.desktopResume!==false
+  $('desktop').disabled=saving
   $('accounts').textContent=s.accounts.length
   $('empty').textContent=s.empty??'—'
   $('pending').textContent=s.jobs.filter(j=>['waiting','queued','submitted'].includes(j.state)).length
@@ -33,11 +35,12 @@ function render(s) {
     return row
   }))
   const jobs=s.jobs.filter(j=>j.state!=='done' || j.source!=='desktop' || j.attempts)
+  for(const j of jobs) if(j.thread && !names.has(j.thread)) void lookupName(j)
   const rows=jobs.map(j=>{
     const row=element('article','','job'),body=element('div','','body')
     const attention=['review','waiting','queued'].includes(j.state)
-    body.append(element('span',j.busy?'等待会话释放':labels[j.state],'pill'+(attention?' warm':'')),element('span','  '+(j.source==='plugin'?'插件':j.source==='mail'?'回信':'桌面')+' · '+date(j.updated),'muted'),element('div',j.cwd,'name'))
-    if(j.thread) body.append(element('div',j.thread,'info'))
+    body.append(element('span',j.busy?'等待会话释放':labels[j.state],'pill'+(attention?' warm':'')),element('span','  '+(j.source==='plugin'?'插件':j.source==='mail'?'回信':'桌面')+' · '+date(j.updated),'muted'),element('div',j.cwd?lastFolder(j.cwd):'Codex','name'))
+    if(j.thread) body.append(element('div',names.get(j.thread)||'正在读取工作文件夹和聊天名称…','info'))
     body.append(element('div',j.note+(j.next?' · 预计复查 '+date(j.next):'')+(j.attempts?' · 已续跑 '+j.attempts+' 次':''),'muted'))
     row.append(body)
     if(['waiting','watch','queued','starting','running','submitted'].includes(j.state)) {
@@ -55,10 +58,21 @@ function render(s) {
   }
   $('jobs').replaceChildren(...rows)
 }
+function lastFolder(path) { return path.replaceAll('\\','/').replace(/\/+$/,'').split('/').at(-1)||'Codex' }
+async function lookupName(j) {
+  if(names.has(j.thread))return
+  names.set(j.thread,'')
+  try {
+    const r=await fetch('/name?thread='+encodeURIComponent(j.thread)+'&cwd='+encodeURIComponent(j.cwd||''),{headers:{'X-Resume-UI':key}})
+    const data=await r.json();names.set(j.thread,data.name||j.thread)
+  }catch{names.set(j.thread,j.thread)}
+  if(current)render(current)
+}
 async function api(action='status',payload={}) {
   if (busy && action==='status') return
   busy=true
   if (action!=='status') promptError=''
+  if (action==='settings') saving=true
   try {
     const r=await fetch('/'+action,{method:'POST',headers:{'Content-Type':'application/json','X-Resume-UI':key},body:JSON.stringify(payload)})
     if(r.status===403){report('本机服务已重启，请重新打开页面。');return}
@@ -67,10 +81,11 @@ async function api(action='status',payload={}) {
     render(data)
     return true
   } catch(e) { report(promptError=e.message==='Failed to fetch'?'本机服务连接中断，请重新打开页面。':e.message) }
-  finally { busy=false }
+  finally { busy=false;if(action==='settings')saving=false }
 }
-$('toggle').onclick=()=>api('settings',{enabled:!current.enabled,parallel:current.parallel})
-$('parallel').onchange=()=>api('settings',{enabled:current.enabled,parallel:Number($('parallel').value)})
+$('toggle').onclick=()=>api('settings',{enabled:!current.enabled,parallel:current.parallel,desktopResume:current.desktopResume!==false})
+$('parallel').onchange=()=>api('settings',{enabled:current.enabled,parallel:Number($('parallel').value),desktopResume:current.desktopResume!==false})
+$('desktop').onchange=()=>api('settings',{enabled:current.enabled,parallel:current.parallel,desktopResume:$('desktop').checked})
 $('refresh').onclick=()=>api('refresh')
 $('clear').onclick=()=>api('clear')
 function form(action) {

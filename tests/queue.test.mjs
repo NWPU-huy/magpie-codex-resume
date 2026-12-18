@@ -10,6 +10,8 @@ import {quotaError,summarize,plan,released} from '../lib/quota.mjs'
 import {snapshot,routed,lastRouteLimited} from '../lib/desktop.mjs'
 import {onRequest} from '../observe.hooks.mjs'
 import {active} from '../lib/runtime.mjs'
+import {Database} from 'bun:sqlite'
+import {threadLabel} from '../lib/title.mjs'
 
 const BASE=Date.parse('2026-01-02T01:00:00Z'), H=3600000
 const iso=t=>new Date(t).toISOString()
@@ -89,7 +91,7 @@ test('pending email instructions expire on settings changes, repeat receipts do 
   }finally{delete globalThis[key]}
 })
 
-test('writer lock defers only resume and survives restart, new turns and expiry prevent replay',async()=>{
+test('writer lock defers email reply and survives restart, new turns and expiry prevent replay',async()=>{
   const key=Symbol.for('magpie.codex.mail.v1')
   globalThis[key]={s:{replyScope:'test'},repliesOn:()=>true}
   try{
@@ -143,7 +145,7 @@ function nativeMail(){
   f.q.mailFollowup(thread,turn,'user reply','unique','a',BASE+H)
   return f
 }
-test('an open owner receives a single native input, restart waits for its exact client ID',async()=>{
+test('an open owner receives a single native mail input, restart waits for its exact client ID',async()=>{
   for(const lost of [false,true]){
     const f=nativeMail()
     f.lostAck=lost
@@ -182,7 +184,74 @@ test('cancel, disable, timeout and unrelated turn only withdraw this pending inp
     expect(f.sent).toHaveLength(0)
   }
 })
-test('native delivery never jumps an existing queued desktop message',async()=>{
+test('quota recovery gives the open desktop owner one 继续 as original-thread user input',async()=>{
+  const f=fixture(),thread=f.add()
+  f.busy=true
+  f.native=[];f.adds=0
+  const original=f.threads.get(thread),oldTurn=original.turn
+  await f.tick()
+  f.refresh()
+  await f.tick();await f.tick()
+  expect(f.q.s.jobs[0].state).toBe('submitted')
+  expect(f.q.s.jobs[0].source).toBe('desktop')
+  expect(f.native).toHaveLength(1)
+  expect(f.native[0].input).toEqual([{type:'text',text:'继续',text_elements:[]}])
+  const clientUserId=f.native[0].clientUserMessageId
+  expect(clientUserId).toBe(f.q.s.jobs[0].submissionId)
+  f.now+=20000
+  f.native.shift()
+  Object.assign(original,{userClientId:clientUserId,turn:randomUUID(),status:'active',started:f.now,kind:null})
+  f.q.observe(thread)
+  await f.tick();await f.tick()
+  expect(f.q.s.jobs[0].state).toBe('watch')
+  expect(f.q.s.jobs[0].attempts).toBe(1)
+  expect(f.q.s.jobs[0].turn).not.toBe(oldTurn)
+  original.status='done';f.now+=6000
+  await f.tick()
+  expect(f.q.s.jobs[0].state).toBe('done')
+  expect(f.adds).toBe(1)
+})
+test('disabling native desktop queue preserves the regular pooled continuation',async()=>{
+  const f=fixture();f.add()
+  f.q.set(true,2,false)
+  await f.tick();f.refresh()
+  await f.tick();await Bun.sleep(5);await f.tick()
+  expect(['starting','running']).toContain(f.q.s.jobs[0].state)
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0].input[0].text).toContain('继续')
+  expect(f.native||[]).toHaveLength(0)
+})
+test('a withdrawn native continuation falls back to backend after the desktop owner releases the thread',async()=>{
+  const f=fixture();f.add();f.busy=true;f.native=[];f.adds=0;active.current=f.q
+  await f.tick();f.refresh()
+  await f.tick();await f.tick()
+  expect(f.q.s.jobs[0].state).toBe('submitted')
+  expect(f.q.s.jobs[0].attempts).toBe(0)
+  f.now+=91000
+  for(let i=0;i<8 && f.q.s.jobs[0].state==='submitted';i++){await f.tick();await Bun.sleep(5)}
+  expect(f.q.s.jobs[0].state).toBe('waiting')
+  expect(f.q.s.jobs[0].waitOnly).toBeUndefined()
+  expect(f.q.s.jobs[0].writerRetryAt).toBeGreaterThan(f.now)
+  expect(f.native||[]).toHaveLength(0)
+  expect(f.q.s.jobs[0].attempts).toBe(0)
+  f.busy=false;f.now=f.q.s.jobs[0].writerRetryAt+20000
+  f.q.nextPoll=0
+  f.q.issue=''
+  f.cards=[card('locked',20,f.now+2*H,f.now),card('pool',90,f.now+5*H,f.now)]
+  await f.q.api.quota().then(q=>f.q.q=q)
+  const job=f.q.s.jobs[0]
+  f.q.s.jobs[0].barriers=plan(f.q.q,f.q.s.jobs[0].failedAt,f.q.s.jobs[0].kind)
+  f.q.s.jobs[0].barriers[0].reset=f.q.s.jobs[0].failedAt+H
+  f.q.s.jobs[0].barriers=f.q.s.jobs[0].barriers.slice(0,1)
+  f.q.q.accounts=f.q.q.accounts.slice(0,1)
+  expect(released(job,f.q.q,f.now)).toBe(true)
+  expect(f.q.eligible(job,f.now)).toBe(true)
+  await f.tick();await f.tick()
+  expect(['starting','running']).toContain(f.q.s.jobs[0].state)
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0].input[0].text).toContain('继续')
+})
+test('native mail delivery never jumps an existing queued desktop message',async()=>{
   const f=nativeMail()
   f.native.push({id:randomUUID(),clientUserMessageId:randomUUID()})
   await f.tick()
@@ -266,6 +335,15 @@ test('incremental rollout parser ignores quoted errors, partial writes and user 
 test('route must be the local Magpie gateway',()=>{
   const d=dir();writeFileSync(join(d,'config.toml'),'openai_base_url="http://127.0.0.1:3425/backend-api/codex"')
   expect(routed(3425,d)).toBe('openai');expect(routed(3000,d)).toBeNull()
+})
+
+test('task card title combines work folder and sidebar name without exposing UUID or prompt',()=>{
+  const path=dir(),thread=randomUUID(),db=new Database(join(path,'state_1.sqlite'))
+  db.exec('CREATE TABLE threads(id TEXT,name TEXT,cwd TEXT)')
+  db.query('INSERT INTO threads VALUES (?,?,?)').run(thread,'PCB1 layout','D:/work/PCB1')
+  db.close()
+  expect(threadLabel(thread,'D:/fallback',path)).toBe('PCB1 · PCB1 layout')
+  expect(threadLabel(randomUUID(),'D:/job-4','missing-folder')).toBe('Codex · 未命名聊天')
 })
 
 test('mixed overload is eligible only with a quota failure on the same final route',()=>{
