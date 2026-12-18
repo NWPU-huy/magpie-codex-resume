@@ -21,6 +21,7 @@ function serve(port) {
       const headers={'Cache-Control':'no-store','Content-Security-Policy':policy,'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'}
       if(req.headers.get('host')!==authority || (origin && origin!=='null' && origin!=='http://'+authority)) return new Response(null,{status:403})
       if (origin==='null') Object.assign(headers,{'Access-Control-Allow-Origin':'null','Access-Control-Allow-Headers':'Content-Type, X-Resume-UI','Access-Control-Allow-Methods':'GET, POST'})
+      if (req.method==='OPTIONS') return new Response(null,{status:204,headers})
       if (req.method==='GET' && path==='/name') {
         const u=new URL(req.url),thread=u.searchParams.get('thread'),cwd=u.searchParams.get('cwd')
         if(req.headers.get('X-Resume-UI')!==session || !thread || !UUID.test(thread) || thread.length>64 || cwd.length>1024)
@@ -35,7 +36,6 @@ function serve(port) {
       }
       // A sandboxed Magpie iframe has an opaque origin. Only the loaded UI
       // receives the random instance value, and every API call must present it.
-      if (req.method==='OPTIONS') return new Response(null,{status:204,headers})
       if (req.method!=='POST' || req.headers.get('X-Resume-UI')!==session || req.headers.get('content-type')!=='application/json') return new Response(null,{status:403,headers})
       try {
         const p=await req.json()
