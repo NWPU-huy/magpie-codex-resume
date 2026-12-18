@@ -62,10 +62,11 @@ function lastFolder(path) { return path.replaceAll('\\','/').replace(/\/+$/,'').
 async function lookupName(j) {
   if(names.has(j.thread))return
   names.set(j.thread,'')
+  const fallback=(j.cwd?lastFolder(j.cwd):'Codex')+' · 未命名聊天'
   try {
     const r=await fetch('/name?thread='+encodeURIComponent(j.thread)+'&cwd='+encodeURIComponent(j.cwd||''),{headers:{'X-Resume-UI':key}})
-    const data=await r.json();names.set(j.thread,data.name||j.thread)
-  }catch{names.set(j.thread,j.thread)}
+    const data=await r.json();names.set(j.thread,data.name||fallback)
+  }catch{names.set(j.thread,fallback)}
   if(current)render(current)
 }
 async function api(action='status',payload={}) {

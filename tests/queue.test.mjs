@@ -342,8 +342,8 @@ test('task card title combines work folder and sidebar name without exposing UUI
   db.exec('CREATE TABLE threads(id TEXT,name TEXT,cwd TEXT)')
   db.query('INSERT INTO threads VALUES (?,?,?)').run(thread,'PCB1 layout','D:/work/PCB1')
   db.close()
-  expect(threadLabel(thread,'D:/fallback',path)).toBe('PCB1 · PCB1 layout')
-  expect(threadLabel(randomUUID(),'D:/job-4','missing-folder')).toBe('Codex · 未命名聊天')
+  expect(threadLabel(thread,'D:/work-folder',path)).toBe('work-folder · PCB1 layout')
+  expect(threadLabel(randomUUID(),'D:/job-4','missing-folder')).toBe('job-4 · 未命名聊天')
 })
 
 test('mixed overload is eligible only with a quota failure on the same final route',()=>{
