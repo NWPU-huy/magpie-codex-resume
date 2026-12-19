@@ -11,7 +11,7 @@ import {snapshot,routed,lastRouteLimited,locate} from '../lib/desktop.mjs'
 import {onRequest} from '../observe.hooks.mjs'
 import {active} from '../lib/runtime.mjs'
 import {Database} from 'bun:sqlite'
-import {threadLabel} from '../lib/title.mjs'
+import {threadLabel,sessionChoices} from '../lib/title.mjs'
 
 const BASE=Date.parse('2026-01-02T01:00:00Z'), H=3600000
 const iso=t=>new Date(t).toISOString()
@@ -368,6 +368,65 @@ test('task card title combines work folder and sidebar name without exposing UUI
   expect(threadLabel(randomUUID(),'D:/job-4','missing-folder')).toBe('job-4 · 未命名聊天')
 })
 
+test('session picker filters archives and subagents, searches duplicate names and never returns prompts',()=>{
+  const path=dir(),a=randomUUID(),b=randomUUID(),c=randomUUID(),db=new Database(join(path,'state_5.sqlite'))
+  db.exec('CREATE TABLE threads(id TEXT, name TEXT, title TEXT, cwd TEXT, updated_at_ms INTEGER, archived INTEGER, source TEXT, attached_thread_parent_id TEXT)')
+  const add=(id,name,cwd,at,archived=0,source='vscode',parent=null)=>db.query('INSERT INTO threads VALUES (?,?,?,?,?,?,?,?)')
+    .run(id,name,'private prompt',cwd,at,archived,source,parent)
+  add(a,'周报','D:/private-path/文档',1)
+  add(b,'周报','D:/private-path/Slides',2)
+  add(c,null,'D:/private-path/旧项目',3)
+  add(randomUUID(),'周报','D:/archive',4,1)
+  add(randomUUID(),'周报','D:/child',5,0,'subagent')
+  add(randomUUID(),'周报','D:/child',6,0,'vscode',b)
+  add(randomUUID(),'token: abcdefghijk','D:/other',7)
+  db.close()
+  writeFileSync(join(path,'session_index.jsonl'),JSON.stringify({id:c,thread_name:'论文修订'})+'\n')
+  expect(sessionChoices('周报',path).items.map(x=>x.thread)).toEqual([b,a])
+  expect(sessionChoices('slideS',path).items[0].thread).toBe(b)
+  expect(sessionChoices('文档 · 周报',path).items[0].thread).toBe(a)
+  expect(sessionChoices(c.toUpperCase(),path).items[0].name).toBe('论文修订')
+  const all=sessionChoices('',path)
+  expect(all.items).toHaveLength(4)
+  expect(JSON.stringify(all)).not.toMatch(/private|token:|abcdefghijk/)
+  expect(sessionChoices('abc%',path).items).toHaveLength(0)
+})
+test('session picker searches beyond the initial page and supports a legacy index without exposing title',()=>{
+  const path=dir(),db=new Database(join(path,'state_1.sqlite'))
+  db.exec('CREATE TABLE threads(id TEXT,title TEXT,cwd TEXT,updated_at INTEGER)')
+  for(let i=0;i<35;i++)db.query('INSERT INTO threads VALUES (?,?,?,?)').run(randomUUID(),'private prompt','/projects/job'+i,i+1)
+  db.close()
+  const page=sessionChoices('',path)
+  expect(page.more).toBeTrue()
+  expect(page.items).toHaveLength(30)
+  const result=sessionChoices('job0',path)
+  expect(result.items[0]).toMatchObject({name:'未命名聊天',updated:1000,folder:'job0'})
+  expect(result.more).toBeFalse()
+  expect(threadLabel(result.items[0].thread,undefined,path)).toBe('job0 · 未命名聊天')
+})
+test('preview is read only; only the confirmed turn may be attached and duplicate attachment is harmless',()=>{
+  const f=fixture(),thread=randomUUID(),turn=randomUUID()
+  const s={id:thread,main:true,cwd:f.path,turn,provider:'openai',status:'active'}
+  f.threads.set(thread,s)
+  const preview=f.q.preview(thread)
+  expect(preview).toMatchObject({eligible:true,turn})
+  expect(f.q.s.jobs).toHaveLength(0)
+  s.turn=randomUUID()
+  expect(()=>f.q.attach(thread,null,preview.turn)).toThrow('已变化')
+  expect(f.q.s.jobs).toHaveLength(0)
+  for(const status of ['done','stopped','failed']){
+    s.status=status
+    expect(f.q.preview(thread).eligible).toBeFalse()
+    expect(()=>f.q.attach(thread,null,s.turn)).toThrow()
+  }
+  s.kind='usage';s.finished=f.now
+  expect(f.q.preview(thread).eligible).toBeTrue()
+  f.q.attach(thread,null,s.turn);f.q.attach(thread,null,s.turn)
+  expect(f.q.s.jobs).toHaveLength(1)
+  expect(f.q.tracking(thread)).toBe('waiting')
+  expect(f.q.preview(thread).eligible).toBeFalse()
+  expect(f.sent).toHaveLength(0)
+})
 test('mixed overload is eligible only with a quota failure on the same final route',()=>{
   const f=fixture(),id=randomUUID(),file=join(f.path,'usage.jsonl')
   const add=(route_id,status,extra={})=>appendFileSync(file,JSON.stringify({agent:'codex',session:id,provider:'codex',t:iso(BASE-1500),ms:1300,route_id,status,...extra})+'\n')

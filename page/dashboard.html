@@ -8,7 +8,22 @@
 <details id="pool"><summary>查看窗口明细</summary><div id="cards"></div><p class="muted">只显示窗口读数。仍有余量的账号可能受限，插件不切换账号，也不向账号发送探测消息。</p></details>
 <div class="row tools"><h2>任务队列</h2><div class="actions"><label>并发 <select id="parallel"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></label><button id="track">接管会话</button><button class="primary" id="new">＋ 新任务</button></div></div>
 <label class="desktop-option"><input id="desktop" type="checkbox"><span><strong>额度续跑时优先发送到桌面会话</strong><small>Codex 桌面端保持运行，且确认原生输入队列安全可用时，额度恢复后会把唯一一条“继续”交给原桌面会话，并沿用号池和权限执行。</small></span></label>
-<form id="add" hidden><label id="path">工作目录<input id="cwd" placeholder="D:\项目\示例" maxlength="1024"></label><label id="message">任务说明<textarea id="text" rows="4" maxlength="16000" placeholder="输入要交给 Codex 的任务"></textarea></label><label id="session">Codex 会话 ID<input id="thread" placeholder="粘贴完整会话 ID"></label><p class="muted" id="hint"></p><div class="actions"><button type="button" id="close">取消</button><button class="primary" id="submit">确认</button></div></form>
+<section id="picker" hidden aria-labelledby="picker-title">
+  <div class="row"><h2 id="picker-title">选择要接管的会话</h2><button class="link" id="dismiss">关闭</button></div>
+  <p class="muted">选择只会查看状态。确认接管后，只有本轮因额度不足中断，才会在额度恢复后自动继续。</p>
+  <div id="browse">
+    <div class="search"><input id="thread" type="search" maxlength="256" autocomplete="off" aria-label="搜索会话" placeholder="搜索聊天名、工作文件夹或会话 ID"><button id="reload">刷新</button></div>
+    <p class="muted" id="matches" role="status"></p><div id="choices"></div>
+  </div>
+  <div id="selection" hidden>
+    <button class="link" id="back">← 返回列表</button>
+    <div id="chosen" class="name"></div>
+    <div class="search"><input id="chosen-id" readonly aria-label="完整会话 ID"><button id="copy">复制 ID</button></div>
+    <p id="eligibility" role="status"></p>
+    <div class="actions"><button class="primary" id="confirm" disabled>确认接管</button></div>
+  </div>
+</section>
+<form id="add" hidden><label>工作目录<input id="cwd" placeholder="D:\项目\示例" maxlength="1024"></label><label>任务说明<textarea id="text" rows="4" maxlength="16000" placeholder="输入要交给 Codex 的任务"></textarea></label><p class="muted">沿用 Codex 当前路由。等待期间任务说明会保存在本机队列中，执行时只允许工作区写入。</p><div class="actions"><button type="button" id="close">取消</button><button class="primary" id="submit">确认</button></div></form>
 <div id="jobs"></div><div class="row muted"><span id="last"></span><button class="link" id="clear">清理已结束记录</button></div>
 <footer>暂停自动发送会保留队列。桌面会话不存在、原生队列已有内容或暂不能确认状态时，继续等待安全重试，或由后台 Codex 恢复任务。投递结果不确定时不会重复发送。连续 3 次额度失败后交回本机处理。保持电脑唤醒，Magpie 网关与续跑插件需持续运行。</footer>
 </main></body></html>

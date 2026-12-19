@@ -4,7 +4,7 @@ import {randomBytes} from 'node:crypto'
 import {active} from './lib/runtime.mjs'
 import {Queue} from './lib/queue.mjs'
 import {Store} from './lib/store.mjs'
-import {threadLabel} from './lib/title.mjs'
+import {threadLabel,sessionChoices} from './lib/title.mjs'
 import {UUID} from './lib/desktop.mjs'
 
 const assets = new Map([['/',['dashboard.html','text/html']],['/app.js',['app.js','text/javascript']],['/style.css',['style.css','text/css']]])
@@ -43,7 +43,16 @@ function serve(port) {
           case '/status': break
           case '/settings': queue.set(p.enabled,p.parallel,p.desktopResume); break
           case '/create': queue.newTask(p.cwd,p.text); break
-          case '/attach': queue.attach(p.thread); break
+          case '/sessions': {
+            const list=sessionChoices(p.query)
+            for(const item of list.items)item.tracking=queue.tracking(item.thread)
+            return Response.json(list,{headers})
+          }
+          case '/preview': {
+            const state=queue.preview(p.thread)
+            return Response.json({...state,name:threadLabel(p.thread.toLowerCase())},{headers})
+          }
+          case '/attach': queue.attach(p.thread,null,p.turn); break
           case '/cancel': await queue.cancel(p.id); break
           case '/refresh': queue.nextPoll=0; break
           case '/clear': queue.clear(); break

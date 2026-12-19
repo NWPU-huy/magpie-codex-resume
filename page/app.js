@@ -2,7 +2,7 @@ const $ = id=>document.getElementById(id)
 document.documentElement.classList.toggle('dark', new URLSearchParams(location.search).get('theme')==='dark')
 const key = document.querySelector('meta[name=instance]').content
 const labels = {watch:'跟踪中',queued:'等待启动',submitted:'待桌面确认',waiting:'等待刷新',starting:'核对会话',running:'执行中',stopping:'正在停止',review:'需检查',skipped:'已跳过',cancelled:'已取消',done:'已完成'}
-let current, mode, promptError='', busy=false, saving=false, names=new Map()
+let current, promptError='', busy=false, saving=false, names=new Map()
 const date = n=>n?new Date(n).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}):'—'
 function element(tag,text,css='') {
   const el=document.createElement(tag)
@@ -69,16 +69,20 @@ async function lookupName(j) {
   }catch{names.set(j.thread,fallback)}
   if(current)render(current)
 }
+async function request(action,payload) {
+  const r=await fetch('/'+action,{method:'POST',headers:{'Content-Type':'application/json','X-Resume-UI':key},body:JSON.stringify(payload)})
+  if(r.status===403)throw Error('本机服务已重启，请重新打开页面。')
+  const data=await r.json()
+  if(!r.ok)throw Error(data.error)
+  return data
+}
 async function api(action='status',payload={}) {
   if (busy && action==='status') return
   busy=true
   if (action!=='status') promptError=''
   if (action==='settings') saving=true
   try {
-    const r=await fetch('/'+action,{method:'POST',headers:{'Content-Type':'application/json','X-Resume-UI':key},body:JSON.stringify(payload)})
-    if(r.status===403){report('本机服务已重启，请重新打开页面。');return}
-    const data=await r.json()
-    if (!r.ok) throw new Error(data.error)
+    const data=await request(action,payload)
     render(data)
     return true
   } catch(e) { report(promptError=e.message==='Failed to fetch'?'本机服务连接中断，请重新打开页面。':e.message) }
@@ -89,23 +93,102 @@ $('parallel').onchange=()=>api('settings',{enabled:current.enabled,parallel:Numb
 $('desktop').onchange=()=>api('settings',{enabled:current.enabled,parallel:current.parallel,desktopResume:$('desktop').checked})
 $('refresh').onclick=()=>api('refresh')
 $('clear').onclick=()=>api('clear')
-function form(action) {
-  mode=action
-  $('add').hidden=false
-  $('path').hidden=$('message').hidden=mode==='attach'
-  $('session').hidden=mode==='create'
-  $('hint').textContent=mode==='create'?'沿用 Codex 当前路由。等待期间任务说明会保存在本机队列中，执行时只允许工作区写入。':'仅接管正在执行或因用量限制失败的会话。已经手动继续的旧轮次将自动跳过。'
-  $(mode==='create'?'cwd':'thread').focus()
+let generation=0,searchTimer
+function closePicker(){
+  generation++
+  clearTimeout(searchTimer)
+  $('picker').hidden=true
+  $('choices').replaceChildren()
+  $('thread').value=''
+  $('confirm').onclick=null
 }
-$('new').onclick=()=>form('create')
-$('track').onclick=()=>form('attach')
+async function inspectChoice(thread,title){
+  const seq=++generation
+  $('browse').hidden=true
+  $('selection').hidden=false
+  $('chosen').textContent=title
+  $('chosen-id').value=thread
+  $('copy').textContent='复制 ID'
+  $('eligibility').textContent='正在核对原会话…'
+  $('confirm').disabled=true
+  $('back').focus()
+  try{
+    const state=await request('preview',{thread})
+    if(seq!==generation)return
+    $('chosen').textContent=state.name||title
+    $('eligibility').textContent=state.note+(state.eligible && !current?.enabled?' 当前已暂停自动发送。':'')
+    if(!state.eligible)return
+    $('confirm').disabled=false
+    $('confirm').onclick=async()=>{
+      if(seq!==generation)return
+      $('confirm').disabled=true
+      const ok=await api('attach',{thread,turn:state.turn})
+      if(seq!==generation)return
+      if(ok){closePicker();$('track').focus()}
+      else $('eligibility').textContent=promptError||'接管失败，请重新选择'
+    }
+  }catch(e){if(seq===generation)$('eligibility').textContent=e.message}
+}
+function searchChoices(delay=0){
+  const seq=++generation,query=$('thread').value.trim()
+  clearTimeout(searchTimer)
+  $('choices').replaceChildren()
+  $('matches').textContent='正在读取本机会话…'
+  searchTimer=setTimeout(async()=>{
+    const exact=/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(query)
+    try{
+      const {items,more}=await request('sessions',{query})
+      if(seq!==generation)return
+      const rows=items.map(item=>{
+        const row=element('button','','choice')
+        const body=element('span','','body')
+        body.append(element('strong',item.name),element('small',item.folder+' · '+date(item.updated)+' · '+item.thread.slice(0,8)))
+        row.append(body,element('span',item.tracking?'已在队列':'查看 ›',item.tracking?'pill':'select-link'))
+        row.onclick=()=>inspectChoice(item.thread,item.name)
+        return row
+      })
+      $('choices').replaceChildren(...rows)
+      $('matches').textContent=rows.length?(more?'按最近更新显示前 30 条，可输入关键词缩小范围。':'找到 '+rows.length+' 个本机主会话'):'未找到匹配的本机主会话，请换个关键词或粘贴完整 ID。'
+      if(rows.length || !exact)return
+    }catch(e){
+      if(seq!==generation)return
+      $('matches').textContent=e.message
+      if(!exact)return
+    }
+    const check=element('button','按完整 ID 核对会话','link')
+    check.onclick=()=>inspectChoice(query.toLowerCase(),'按 ID 核对')
+    $('choices').append(check)
+  },delay)
+}
+function browse(){
+  $('add').hidden=$('selection').hidden=true
+  $('picker').hidden=$('browse').hidden=false
+  $('thread').focus()
+  searchChoices()
+}
+$('copy').onclick=async()=>{
+  const field=$('chosen-id'),seq=generation
+  try{
+    await navigator.clipboard.writeText(field.value)
+    if(seq===generation)$('copy').textContent='已复制'
+  }catch{
+    if(seq!==generation)return
+    field.focus();field.select()
+    $('copy').textContent='按 Ctrl+C'
+  }
+}
+$('new').onclick=()=>{closePicker();$('add').hidden=false;$('cwd').focus()}
+$('track').onclick=$('back').onclick=browse
+$('thread').oninput=()=>searchChoices(180)
+$('reload').onclick=()=>searchChoices()
+$('dismiss').onclick=()=>{closePicker();$('track').focus()}
 $('close').onclick=()=>{ $('add').hidden=true;promptError='';report('') }
 $('add').onsubmit=async e=>{
   e.preventDefault()
   $('submit').disabled=true
-  const ok=await api(mode,mode==='create'?{cwd:$('cwd').value.trim(),text:$('text').value}:{thread:$('thread').value.trim()})
+  const ok=await api('create',{cwd:$('cwd').value.trim(),text:$('text').value})
   $('submit').disabled=false
-  if(ok){$('add').hidden=true;$('text').value='';$('thread').value=''}
+  if(ok){$('add').hidden=true;$('text').value=''}
 }
 api()
 setInterval(()=>{ if (!document.hidden) api() },4000)
