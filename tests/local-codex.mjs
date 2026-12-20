@@ -12,6 +12,7 @@ import {Store} from '../lib/store.mjs'
 const folder = mkdtempSync(join(tmpdir(),'magpie-codex-local-'))
 process.env.CODEX_HOME=folder
 const desktop=process.argv.includes('--desktop')
+const idle=process.argv.includes('--idle')
 let reject=true, count=0,continued=false
 const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
   if (!new URL(req.url).pathname.endsWith('/responses')) return new Response('not found',{status:404})
@@ -43,10 +44,11 @@ const api={now,locate:id=>locate(id,folder),provider:()=>routed(server.port,fold
   quota:async()=>summarize([{provider:'codex',pin:'local-test',readAt:new Date(now()).toISOString(),
     windows:[{name:'5 hours',remaining:reject && count>0 ? 0 : 80,resetsAt:new Date(reset+offset).toISOString()}]}],now())}
 // In desktop mode keep the original server alive, owning the failed turn.
-let releaseWriter
+let releaseWriter,owner
 if(desktop)api.rpc=(file,onEvent,onClose)=>{
   const rpc=new Rpc(file,onEvent,onClose)
   if(!releaseWriter){
+    owner=rpc
     releaseWriter=rpc.close.bind(rpc)
     rpc.close=()=>{}
   }
@@ -65,6 +67,20 @@ async function until(q,expected) {
 }
 try {
   const q=new Queue(store,server.port,api)
+  q.set(true,2,desktop||idle)
+  const messages=[]
+  let mail
+  if(process.argv.includes('--mail')){
+    const {Mail}=await import('../../magpie-codex-mail/lib/engine.mjs')
+    let state={enabled:true,attachments:true,replies:true,watch:{},items:[]}
+    mail=new Mail({load:()=>state,save:s=>{state=s}},{locate:api.locate,now,revision:()=>1,resume:()=>q,request:async p=>{
+      if(p.op==='info')return {identity:'local',cursor:[1,0]}
+      if(p.op==='send'){messages.push(p.job);return {ok:true,attachments:0}}
+      return {answers:[],cursor:[1,1]}
+    }})
+    globalThis[Symbol.for('magpie.codex.mail.v1')]=mail
+    await mail.config()
+  }
   q.newTask(folder,'Reply with OK.')
   const first=await until(q,'waiting')
   await Bun.sleep(1000)
@@ -78,25 +94,49 @@ try {
   reject=false;offset=3616000
   const reopened=new Queue(store,server.port,api)
   let submitted
-  if(desktop){
+  if(desktop||idle){
     submitted=(await until(reopened,'submitted')).submissionId
     assert.ok(submitted)
-    console.log('Native queue accepted continuation while original writer is open')
+    if(idle){
+      await Bun.sleep(1200)
+      assert.equal(count,1)
+      owner=new Rpc(q.api.file())
+      releaseWriter=owner.close.bind(owner)
+      await owner.init()
+      // Simulate the user reopening this chat, independently of the plugin.
+      await owner.call('thread/resume',{threadId:first.thread,cwd:folder,excludeTurns:true})
+    }
+    console.log('Native queue accepted continuation',idle?'before reopening':'with writer open')
   }
   const second=await until(reopened,'done')
+  if(mail){
+    // Deliberately scan late, with no gateway observation for either turn.
+    for(let i=0;i<5;i++){await mail.tick();await Bun.sleep(100)}
+    assert.equal(messages.filter(m=>m.kind==='done'&&m.thread===second.thread&&m.turn===second.turn&&m.body.includes('RESUME_OK')).length,1)
+    assert.equal(messages.filter(m=>m.kind==='error'&&m.turn===first.turn).length,1)
+    assert.equal(messages.length,2)
+    console.log('PASS | one error and one exact completion without gateway hooks')
+  }
   await Bun.sleep(2000)
   assert.equal(count,2);assert.notEqual(first.turn,second.turn)
   assert.equal(snapshot(file).turn,second.turn)
   assert.equal(snapshot(file).status,'done')
   assert.equal(first.thread,second.thread)
   assert.equal(second.attempts,1)
-  if(desktop){
+  if(desktop||idle){
     assert.equal(snapshot(file).userClientId,submitted)
     assert.equal(continued,true)
-    console.log('PASS | owner consumed exactly one 继续 in the same thread')
+    const follow=await owner.call('turn/start',{threadId:first.thread,input:[{type:'text',text:'User correction',text_elements:[]}]})
+    const deadline=Date.now()+20000
+    while(Date.now()<deadline && (snapshot(file).turn!==follow.turn.id || snapshot(file).status!=='done'))await Bun.sleep(200)
+    assert.equal(snapshot(file).turn,follow.turn.id)
+    assert.equal(snapshot(file).status,'done')
+    assert.equal(count,3)
+    console.log('PASS | owner consumed exactly one 继续 and accepted a manual correction in the same chat')
   }
   console.log('PASS | real Codex, queued after 429, simulated restart + reset, same thread, distinct turns, no real model calls')
 }finally{
+  delete globalThis[Symbol.for('magpie.codex.mail.v1')]
   releaseWriter?.()
   store.close()
   server.stop(true)

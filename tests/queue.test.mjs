@@ -26,12 +26,14 @@ afterEach(()=>{active.current=null;delete globalThis[Symbol.for('magpie.codex.ma
 function fixture() {
   const path=dir(), store=new Store(path), sent=[], threads=new Map(), events=new Map()
   stores.push(store)
-  const f={store,path,sent,threads,now:BASE,cards:[card('locked',20,BASE+2*H),card('pool',0,BASE+H)]}
+  const f={store,path,sent,threads,calls:[],native:[],adds:0,now:BASE,cards:[card('locked',20,BASE+2*H),card('pool',0,BASE+H)]}
   const api={now:()=>f.now,locate:id=>id,snapshot:id=>threads.get(id),provider:()=> 'openai',file:()=> 'codex',
     quota:async()=>summarize(f.cards,f.now),rpc:(file,event)=>({init:async()=>{},close:()=>{},call:async(method,p)=>{
+      f.calls.push(method)
       const s=threads.get(p.threadId)
       if(method==='thread/turns/list')return {data:[{id:s.turn,status:s.status==='done'?'completed':s.status,error:err}]}
       if(method==='thread/resume' && f.busy)throw rpcError(method,{code:-32600,message:'thread '+p.threadId+' already has an active writer'})
+      if(method==='thread/queue/list' && f.noQueue)throw Error('unsupported')
       if(method==='thread/queue/list')return {data:[...f.native]}
       if(method==='thread/queue/add'){
         const item={id:randomUUID(),clientUserMessageId:p.clientUserMessageId,input:p.input}
@@ -166,7 +168,7 @@ test('an open owner receives a single native mail input, restart waits for its e
     expect(f.adds).toBe(1);expect(f.sent).toHaveLength(0)
   }
 })
-test('cancel, disable, timeout and unrelated turn only withdraw this pending input',async()=>{
+test('cancel, disable and conflicts withdraw only our input; a timeout checks without resending',async()=>{
   for(const mode of ['cancel','disable','conflict','timeout','missing']){
     const f=nativeMail();await f.tick()
     const j=f.q.s.jobs[0]
@@ -177,8 +179,11 @@ test('cancel, disable, timeout and unrelated turn only withdraw this pending inp
     if(mode==='conflict')Object.assign(f.session,{turn:randomUUID(),userClientId:randomUUID()})
     if(mode==='missing')f.native.pop()
     f.now+=91000;await f.tick()
-    expect(f.native).toEqual([other])
-    expect(j.state).toBe(mode==='timeout'?'queued':mode==='missing'?'review':'cancelled')
+    if(mode==='timeout'){
+      expect(f.native).toHaveLength(2)
+      expect(f.native[1].clientUserMessageId).toBe(j.id)
+    }else expect(f.native).toEqual([other])
+    expect(j.state).toBe(mode==='timeout'?'submitted':mode==='missing'?'review':'cancelled')
     f.now+=60000;await f.tick()
     expect(f.adds).toBe(1)
     expect(f.sent).toHaveLength(0)
@@ -221,35 +226,67 @@ test('disabling native desktop queue preserves the regular pooled continuation',
   expect(f.sent[0].input[0].text).toContain('继续')
   expect(f.native||[]).toHaveLength(0)
 })
-test('a withdrawn native continuation falls back to backend after the desktop owner releases the thread',async()=>{
-  const f=fixture();f.add();f.busy=true;f.native=[];f.adds=0;active.current=f.q
-  await f.tick();f.refresh()
-  await f.tick();await f.tick()
+test('an idle desktop chat retains one native continuation across a timeout and restart, with no writer acquired',async()=>{
+  const f=fixture(),thread=f.add(),turn=randomUUID(),followed=[]
+  globalThis[Symbol.for('magpie.codex.mail.v1')]={followTurn:(...args)=>followed.push(args)}
+  await f.tick();f.refresh();await f.tick()
+  expect(f.native[0].input[0].text).toBe('继续')
+  expect(followed).toHaveLength(0)
+  f.setup();f.now+=91000;await f.tick()
   expect(f.q.s.jobs[0].state).toBe('submitted')
-  expect(f.q.s.jobs[0].attempts).toBe(0)
-  f.now+=91000
-  for(let i=0;i<8 && f.q.s.jobs[0].state==='submitted';i++){await f.tick();await Bun.sleep(5)}
-  expect(f.q.s.jobs[0].state).toBe('waiting')
-  expect(f.q.s.jobs[0].waitOnly).toBeUndefined()
-  expect(f.q.s.jobs[0].writerRetryAt).toBeGreaterThan(f.now)
-  expect(f.native||[]).toHaveLength(0)
-  expect(f.q.s.jobs[0].attempts).toBe(0)
-  f.busy=false;f.now=f.q.s.jobs[0].writerRetryAt+20000
-  f.q.nextPoll=0
-  f.q.issue=''
-  f.cards=[card('locked',20,f.now+2*H,f.now),card('pool',90,f.now+5*H,f.now)]
-  await f.q.api.quota().then(q=>f.q.q=q)
-  const job=f.q.s.jobs[0]
-  f.q.s.jobs[0].barriers=plan(f.q.q,f.q.s.jobs[0].failedAt,f.q.s.jobs[0].kind)
-  f.q.s.jobs[0].barriers[0].reset=f.q.s.jobs[0].failedAt+H
-  f.q.s.jobs[0].barriers=f.q.s.jobs[0].barriers.slice(0,1)
-  f.q.q.accounts=f.q.q.accounts.slice(0,1)
-  expect(released(job,f.q.q,f.now)).toBe(true)
-  expect(f.q.eligible(job,f.now)).toBe(true)
+  expect(f.native).toHaveLength(1)
+  const {clientUserMessageId}=f.native.shift()
+  Object.assign(f.threads.get(thread),{turn,userClientId:clientUserMessageId,status:'done',finished:f.now})
   await f.tick();await f.tick()
-  expect(['starting','running']).toContain(f.q.s.jobs[0].state)
-  expect(f.sent).toHaveLength(1)
-  expect(f.sent[0].input[0].text).toContain('继续')
+  expect(f.q.s.jobs[0].state).toBe('done')
+  expect(followed).toEqual([[thread,turn]])
+  expect(f.calls).not.toContain('thread/resume')
+  expect(f.calls).not.toContain('turn/start')
+  expect(f.adds).toBe(1)
+})
+test('manual adjustment before the first poll preserves the exact previous completion and never replays it',async()=>{
+  const f=fixture(),thread=f.add(),turn=randomUUID(),next=randomUUID(),followed=[]
+  globalThis[Symbol.for('magpie.codex.mail.v1')]={followTurn:(...args)=>followed.push(args)}
+  await f.tick();f.refresh();await f.tick()
+  const item=f.native.shift(),file=join(f.path,'rapid.jsonl')
+  const log=(type,payload)=>JSON.stringify({type,payload,timestamp:iso(f.now)})+'\n'
+  writeFileSync(file,log('session_meta',{id:thread,source:'vscode',cwd:f.path,model_provider:'openai'})+
+    log('event_msg',{type:'task_started',turn_id:turn})+
+    log('event_msg',{type:'item_completed',turn_id:turn,item:{type:'UserMessage',client_id:item.clientUserMessageId}})+
+    log('event_msg',{type:'task_complete',turn_id:turn})+log('event_msg',{type:'task_started',turn_id:next}))
+  f.q.api.locate=()=>file
+  f.q.api.snapshot=snapshot
+  await f.tick();await f.tick()
+  expect(followed).toEqual([[thread,turn]])
+  expect(f.q.s.jobs.map(j=>[j.state,j.turn])).toEqual([['done',turn],['watch',next]])
+  expect(f.adds).toBe(1)
+  expect(f.sent).toHaveLength(0)
+})
+test('desktop mode waits behind existing input or an unsupported queue and never takes over',async()=>{
+  for(const unsupported of [true,false]){
+    const f=fixture();f.add()
+    f.noQueue=unsupported
+    if(!unsupported)f.native.push({id:randomUUID()})
+    await f.tick();f.refresh();await f.tick()
+    expect(f.q.s.jobs[0].state).toBe('waiting')
+    expect(f.adds).toBe(0)
+    f.noQueue=false;f.native=[];f.now+=31000
+    await f.tick()
+    expect(f.adds).toBe(1)
+    expect(f.calls).not.toContain('thread/resume')
+    expect(f.sent).toHaveLength(0)
+  }
+})
+test('a confirmed background retry registers the exact new turn with mail even without a hook',async()=>{
+  const f=fixture(),thread=f.add(),followed=[]
+  globalThis[Symbol.for('magpie.codex.mail.v1')]={followTurn:(...args)=>followed.push(args)}
+  f.q.set(true,2,false)
+  await f.tick();f.refresh();await f.tick()
+  const turn=f.q.s.jobs[0].turn
+  expect(followed[0]).toEqual([thread,turn])
+  f.finish(thread)
+  expect(followed.at(-1)).toEqual([thread,turn])
+  expect(f.q.s.jobs[0].state).toBe('done')
 })
 test('native mail delivery never jumps an existing queued desktop message',async()=>{
   const f=nativeMail()
@@ -281,7 +318,7 @@ test('stale, signed-out, disabled, erroneous or weekly-exhausted cards do not re
   expect(plan(summarize([card('b',0,BASE+H,BASE,0)],BASE),BASE,'usage')[0].reset).toBe(BASE+80*H)
 })
 test('ignores a phantom balance and resumes exactly once on a real window change',async()=>{
-  const f=fixture(), id=f.add();await f.tick();await f.tick();expect(f.sent).toHaveLength(0)
+  const f=fixture(), id=f.add();f.q.set(true,2,false);await f.tick();await f.tick();expect(f.sent).toHaveLength(0)
   f.setup();await f.tick();expect(f.sent).toHaveLength(0)
   f.now+=H+20000;f.cards=[card('locked',20,BASE+2*H,f.now)];await f.tick();expect(f.sent).toHaveLength(0)
   f.cards.push(card('pool',80,f.now+5*H,f.now));f.q.nextPoll=0;await f.tick();expect(f.sent).toHaveLength(1)
@@ -305,7 +342,7 @@ test('pause, explicit cancel, newer desktop turn and aborted task all block disp
   expect(f.q.s.jobs.map(x=>x.state)).toEqual(['cancelled','skipped','skipped'])
 })
 test('concurrency ceiling and 15-second spacing survive simultaneous resets',async()=>{
-  const f=fixture(),id=f.add();f.add();f.add();await f.tick();f.refresh();await f.tick();await f.tick();expect(f.sent.length).toBe(1)
+  const f=fixture(),id=f.add();f.q.set(true,2,false);f.add();f.add();await f.tick();f.refresh();await f.tick();await f.tick();expect(f.sent.length).toBe(1)
   f.now+=16000;await f.tick();expect(f.sent.length).toBe(2);f.now+=16000;await f.tick();expect(f.sent.length).toBe(2)
   f.finish(id);await f.tick();expect(f.sent.length).toBe(3)
 })
@@ -315,7 +352,7 @@ test('plugin tasks wait before their first send and do not replay after a crash'
   f.setup();f.now+=16000;await f.tick();expect(f.q.s.jobs[0].state).toBe('review');expect(f.sent.length).toBe(1)
 })
 test('three unproductive quota retries stop the thread',async()=>{
-  const f=fixture(),id=f.add();await f.tick()
+  const f=fixture(),id=f.add();f.q.set(true,2,false);await f.tick()
   for(let i=0;i<3;i++){
     f.refresh();await f.tick();expect(f.sent.length).toBe(i+1)
     f.cards=[card('pool',0,f.now+H,f.now)];f.q.q=null;f.finish(id,'failed');await f.tick()
@@ -446,7 +483,7 @@ test('a new desktop request supersedes the pending job and is itself tracked',as
   expect(f.sent).toHaveLength(0);expect(f.q.s.jobs.map(j=>j.state)).toEqual(['skipped','watch'])
 })
 test('quota failure with only phantom positive cards still waits for a fresh window',async()=>{
-  const f=fixture();f.cards=[card('a',93,BASE+H)];f.add();await f.tick()
+  const f=fixture();f.q.set(true,2,false);f.cards=[card('a',93,BASE+H)];f.add();await f.tick()
   f.now+=20000;await f.tick();expect(f.sent).toHaveLength(0)
   f.now+=H;f.cards=[card('a',93,BASE+H,f.now)];await f.tick();expect(f.sent).toHaveLength(0)
   f.now+=61000;f.cards=[card('a',95,BASE+6*H,f.now)];await f.tick();expect(f.sent).toHaveLength(1)
