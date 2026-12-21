@@ -5,6 +5,7 @@ import {mkdtempSync,mkdirSync,rmSync,writeFileSync,appendFileSync,realpathSync} 
 import {randomUUID} from 'node:crypto'
 import {Store} from '../lib/store.mjs'
 import {Queue} from '../lib/queue.mjs'
+import {availableProjects} from '../lib/projects.mjs'
 import {rpcError} from '../lib/codex.mjs'
 import {quotaError,summarize,plan,released} from '../lib/quota.mjs'
 import {snapshot,routed,lastRouteLimited,locate} from '../lib/desktop.mjs'
@@ -76,6 +77,51 @@ function fixture() {
   return f
 }
 
+test('only real project roots can be selected, with pagination and duplicate filtering',async()=>{
+  const path=dir(),p={id:randomUUID(),name:'同名',roots:[{path},{path},{path:join(path,'gone')}]}
+  const second={...p,id:randomUUID()}
+  const result=await availableProjects({call:async(method,{cursor})=>cursor?{data:[p,second]}:{data:[p],nextCursor:'next'}})
+  expect(result.map(x=>x.id)).toEqual([p.id,second.id])
+  expect(result[0].cwd).toBe(path)
+})
+test('mail-created chats bind the project, check identity again, and never run in a changed project',async()=>{
+  for(const mode of ['ok','changed','device','wrong project','expired']){
+    const f=fixture(),id=randomUUID()
+    const project={id,name:'示例',roots:[{path:f.path}]}
+    const [row]=await availableProjects({call:async()=>({data:[project]})})
+    const bridge=globalThis[Symbol.for('magpie.codex.mail.v1')]={s:{},user:{},projectAllowed:()=>true}
+    const start=f.q.api.rpc
+    f.q.api.rpc=(...args)=>{
+      const rpc=start(...args),call=rpc.call
+      rpc.call=async (method,p)=>{
+        if(method==='project/read')return {project}
+        if(method==='thread/start'){
+          expect(p.projectId).toBe(id)
+          expect(p.cwd).toBe(f.path)
+          const r=await call(method,p)
+          Object.assign(r.thread,{cwd:f.path,projectId:mode==='wrong project'?randomUUID():id})
+          return r
+        }
+        if(method==='thread/name/set'){expect(p.name).toBe('任务');return {}}
+        return call(method,p)
+      }
+      return rpc
+    }
+    const submit=()=>f.q.projectTask(row,'任务','do work','receipt','scope',f.now+H,'PC')
+    expect(submit()).toBe(submit())
+    if(mode==='changed')project.name='new'
+    if(mode==='expired')f.now+=H
+    if(mode==='device')bridge.projectAllowed=()=>false
+    await f.tick();await f.tick()
+    expect(f.q.s.jobs).toHaveLength(1)
+    expect(f.sent.length).toBe(mode==='ok'?1:0)
+    if(mode==='ok'){
+      expect(f.sent[0].input[0].text).toBe('do work')
+      f.finish(f.q.s.jobs[0].thread)
+      expect(f.q.mailStatus('receipt').state).toBe('done')
+    }
+  }
+})
 test('pending email instructions expire on settings changes, repeat receipts do not enqueue twice',async()=>{
   const f=fixture(),thread=randomUUID(),turn=randomUUID()
   const key=Symbol.for('magpie.codex.mail.v1')
