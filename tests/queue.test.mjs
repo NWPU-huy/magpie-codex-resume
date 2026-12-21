@@ -27,11 +27,11 @@ function fixture() {
   const path=dir(), store=new Store(path), sent=[], threads=new Map(), events=new Map()
   stores.push(store)
   const f={store,path,sent,threads,calls:[],native:[],adds:0,now:BASE,cards:[card('locked',20,BASE+2*H),card('pool',0,BASE+H)]}
-  const api={now:()=>f.now,locate:id=>id,snapshot:id=>threads.get(id),provider:()=> 'openai',file:()=> 'codex',
+  const api={now:()=>f.now,locate:id=>id,snapshot:id=>threads.get(id),writerFree:()=>!!f.free,provider:()=> 'openai',file:()=> 'codex',
     quota:async()=>summarize(f.cards,f.now),rpc:(file,event)=>({init:async()=>{},close:()=>{},call:async(method,p)=>{
       f.calls.push(method)
       const s=threads.get(p.threadId)
-      if(method==='thread/turns/list')return {data:[{id:s.turn,status:s.status==='done'?'completed':s.status,error:err}]}
+      if(method==='thread/turns/list')return {data:[{id:s.turn,status:s.status==='done'?'completed':s.status==='active'?'inProgress':s.status,error:err}]}
       if(method==='thread/resume' && f.busy)throw rpcError(method,{code:-32600,message:'thread '+p.threadId+' already has an active writer'})
       if(method==='thread/queue/list' && f.noQueue)throw Error('unsupported')
       if(method==='thread/queue/list')return {data:[...f.native]}
@@ -42,6 +42,7 @@ function fixture() {
         return {queuedSubmission:item}
       }
       if(method==='thread/queue/delete'){
+        if(f.onDelete)return f.onDelete(p)
         const index=f.native.findIndex(x=>x.id===p.queuedSubmissionId)
         if(index<0)return {deleted:false}
         f.native.splice(index,1)
@@ -226,13 +227,13 @@ test('disabling native desktop queue preserves the regular pooled continuation',
   expect(f.sent[0].input[0].text).toContain('继续')
   expect(f.native||[]).toHaveLength(0)
 })
-test('an idle desktop chat retains one native continuation across a timeout and restart, with no writer acquired',async()=>{
+test('a desktop chat consumes its single input within the grace period across a restart',async()=>{
   const f=fixture(),thread=f.add(),turn=randomUUID(),followed=[]
   globalThis[Symbol.for('magpie.codex.mail.v1')]={followTurn:(...args)=>followed.push(args)}
   await f.tick();f.refresh();await f.tick()
   expect(f.native[0].input[0].text).toBe('继续')
   expect(followed).toHaveLength(0)
-  f.setup();f.now+=91000;await f.tick()
+  f.setup();f.now+=29000;await f.tick()
   expect(f.q.s.jobs[0].state).toBe('submitted')
   expect(f.native).toHaveLength(1)
   const {clientUserMessageId}=f.native.shift()
@@ -243,6 +244,125 @@ test('an idle desktop chat retains one native continuation across a timeout and 
   expect(f.calls).not.toContain('thread/resume')
   expect(f.calls).not.toContain('turn/start')
   expect(f.adds).toBe(1)
+})
+test('unowned threads go directly to the background for both reply and quota without a queue entry',async()=>{
+  for(const mail of [true,false]){
+    const f=mail?nativeMail():fixture()
+    f.free=true;f.busy=false
+    if(!mail){f.add();await f.tick();f.refresh()}
+    await f.tick()
+    const j=f.q.s.jobs[0]
+    expect(f.calls).toContain('thread/resume')
+    expect(f.sent.map(x=>x.input[0].text)).toEqual([mail?'user reply':'继续'])
+    expect(f.adds).toBe(0)
+    expect(j.attempts).toBe(mail?0:1)
+    f.finish(j.thread)
+    expect(j.state).toBe('done')
+  }
+})
+test('after exactly 30s only a confirmed withdrawal allows a single background start across restarts',async()=>{
+  for(const mail of [true,false]){
+    const f=mail?nativeMail():fixture()
+    f.busy=false
+    if(!mail){f.add();await f.tick();f.refresh()}
+    await f.tick()
+    f.now+=29999;await f.tick()
+    expect(f.calls).not.toContain('thread/queue/delete')
+    expect(f.native).toHaveLength(1)
+    f.setup();f.now+=1;await f.tick()
+    expect(f.native).toHaveLength(0)
+    expect(f.q.s.jobs[0].afterWithdraw).toBeTrue()
+    f.setup();await f.tick();await f.tick()
+    expect(f.sent.map(x=>x.input[0].text)).toEqual([mail?'user reply':'继续'])
+    expect(f.adds).toBe(1)
+    const j=f.q.s.jobs[0]
+    expect(j.attempts).toBe(mail?0:1)
+    expect(j.afterWithdraw).toBeUndefined()
+    f.finish(j.thread);f.setup();f.now+=60000;await f.tick()
+    expect(f.sent).toHaveLength(1)
+    expect(f.q.s.jobs[0].state).toBe('done')
+  }
+})
+test('a desktop consuming during withdrawal or an ambiguous delete must not cause another send',async()=>{
+  for(const mode of ['consumed','missing','timeout','modified','replaced','cancel','newer','manual input']){
+    const f=nativeMail();f.busy=false
+    await f.tick()
+    const j=f.q.s.jobs[0]
+    if(mode==='modified')f.native[0].input[0].text='edited'
+    if(mode==='replaced')f.native[0].id=randomUUID()
+    f.onDelete=async()=>{
+      const item=f.native.shift()
+      if(mode==='consumed')Object.assign(f.session,{turn:randomUUID(),userClientId:item.clientUserMessageId,status:'done'})
+      if(mode==='timeout')throw Error('unknown result')
+      if(mode==='cancel')await f.q.cancel(j.id)
+      if(mode==='newer')f.session.turn=randomUUID()
+      if(mode==='manual input')f.native.push({id:randomUUID()})
+      return {deleted:['cancel','newer','manual input'].includes(mode)}
+    }
+    f.now+=30000;await f.tick();await f.tick();f.setup();f.now+=61000;await f.tick()
+    expect(f.calls).not.toContain('thread/resume')
+    expect(f.sent).toHaveLength(0)
+    expect(f.adds).toBe(1)
+    if(['modified','replaced','manual input'].includes(mode))expect(f.native).toHaveLength(1)
+    if(mode==='consumed')expect(j.state).toBe('done')
+  }
+})
+test('cancel never removes a manually edited answer, and handoff rechecks quota and settings',async()=>{
+  const edited=nativeMail();await edited.tick()
+  edited.native[0].input[0].text='local change'
+  await edited.q.cancel(edited.q.s.jobs[0].id);await edited.tick()
+  expect(edited.native[0].input[0].text).toBe('local change')
+  expect(edited.calls).not.toContain('thread/queue/delete')
+  for(const mode of ['expired','disabled','quota','route','paused']){
+    const f=nativeMail()
+    f.busy=false;await f.tick()
+    f.now+=31000;await f.tick()
+    expect(f.native).toHaveLength(0)
+    if(mode==='expired')f.now+=H
+    if(mode==='disabled')f.mail.s.replyScope='different'
+    if(mode==='quota')f.cards=[card('pool',0,BASE+H,f.now)]
+    if(mode==='route')f.q.api.provider=()=>null
+    if(mode==='paused')f.q.set(false,2)
+    await f.tick();await f.tick()
+    expect(f.sent).toHaveLength(0)
+    expect(f.adds).toBe(1)
+  }
+})
+test('a racing writer triggers only native delivery, a busy writer after withdrawal preserves one pending copy',async()=>{
+  const f=nativeMail();f.free=true;await f.tick()
+  expect(f.adds).toBe(1)
+  const first=f.native[0]
+  f.free=false;f.now+=31000;await f.tick();await f.tick()
+  expect(f.native).toHaveLength(1)
+  expect(f.native[0].clientUserMessageId).not.toBe(first.clientUserMessageId)
+  expect(f.native[0].input).toEqual(first.input)
+  f.now+=31000;await f.tick();await f.tick()
+  expect(f.adds).toBe(2)
+  expect(f.sent).toHaveLength(0)
+  f.busy=false;f.free=true;await f.tick();await f.tick()
+  expect(f.sent).toHaveLength(1)
+  expect(f.native).toHaveLength(0)
+})
+test('active asynchronous answers stay native, respect local answers and never take the live writer',async()=>{
+  for(const mode of ['answer','closed','finish']){
+    const f=nativeMail()
+    f.q.s.jobs=[];f.free=false;f.busy=false;f.session.status='active'
+    const {id,turn}=f.session
+    f.q.attach(id)
+    f.mail.questionOpen=()=>true
+    expect(f.q.mailFollowup(id,turn,'answer','new','a',BASE+H,'q')).toBe('queued')
+    await f.tick();f.now+=61000;await f.tick()
+    expect(f.native).toHaveLength(1)
+    expect(f.calls).not.toContain('thread/resume')
+    const j=f.q.s.jobs[1]
+    if(mode==='answer')f.session.inputIds=[f.native.shift().clientUserMessageId]
+    if(mode==='closed')f.mail.questionOpen=()=>false
+    if(mode==='finish')f.session.status='done'
+    await f.tick();await f.tick()
+    expect(f.native).toHaveLength(0)
+    expect(j.state).toBe(mode==='answer'?'watch':mode==='closed'?'cancelled':'running')
+    expect(f.sent).toHaveLength(mode==='finish'?1:0)
+  }
 })
 test('manual adjustment before the first poll preserves the exact previous completion and never replays it',async()=>{
   const f=fixture(),thread=f.add(),turn=randomUUID(),next=randomUUID(),followed=[]

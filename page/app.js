@@ -39,7 +39,8 @@ function render(s) {
   const rows=jobs.map(j=>{
     const row=element('article','','job'),body=element('div','','body')
     const attention=['review','waiting','queued'].includes(j.state)
-    body.append(element('span',j.busy?'等待投递':labels[j.state],'pill'+(attention?' warm':'')),element('span','  '+(j.source==='plugin'?'插件':j.source==='mail'?'回信':'桌面')+' · '+date(j.updated),'muted'),element('div',j.cwd?lastFolder(j.cwd):'Codex','name'))
+    const state=j.busy?'等待投递':j.afterWithdraw && ['waiting','queued'].includes(j.state)?'等待后台':labels[j.state]
+    body.append(element('span',state,'pill'+(attention?' warm':'')),element('span','  '+(j.source==='plugin'?'插件':j.source==='mail'?'回信':'桌面')+' · '+date(j.updated),'muted'),element('div',j.cwd?lastFolder(j.cwd):'Codex','name'))
     if(j.thread) body.append(element('div',names.get(j.thread)||'正在读取工作文件夹和聊天名称…','info'))
     body.append(element('div',j.note+(j.next?' · 预计复查 '+date(j.next):'')+(j.attempts?' · 已续跑 '+j.attempts+' 次':''),'muted'))
     row.append(body)

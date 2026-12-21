@@ -1,13 +1,13 @@
 <!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="instance" content="__INSTANCE__"><title>Codex 续跑</title><link rel="stylesheet" href="style.css"><script defer src="app.js"></script></head>
 <body><main>
 <header><div><p class="eyebrow"><span class="dot"></span> MAGPIE &nbsp; / &nbsp; CODEX</p><h1>自动续跑</h1></div><button id="toggle" disabled>连接中</button></header>
-<p id="intro">额度恢复后，在原会话发送一次“继续”。桌面模式下可在 Codex 中随时追加要求。</p>
+<p id="intro">额度恢复后，在原会话发送一次“继续”。保持 Magpie 运行，聊天窗口可以关闭。</p>
 <div role="alert" id="alert" hidden></div>
 <section class="metrics"><div><span>可见账号</span><strong id="accounts">—</strong></div><div><span>五小时已满</span><strong id="empty">—</strong></div><div><span>等待续跑</span><strong id="pending">—</strong></div><div><span>后台执行</span><strong id="running">—</strong></div></section>
 <div class="row muted"><span id="read">正在读取号池…</span><button class="link" id="refresh">刷新额度</button></div>
 <details id="pool"><summary>查看窗口明细</summary><div id="cards"></div><p class="muted">只显示窗口读数。仍有余量的账号可能受限，插件不切换账号，也不向账号发送探测消息。</p></details>
 <div class="row tools"><h2>任务队列</h2><div class="actions"><label>并发 <select id="parallel"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></label><button id="track">接管会话</button><button class="primary" id="new">＋ 新任务</button></div></div>
-<label class="desktop-option"><input id="desktop" type="checkbox"><span><strong>额度续跑只用桌面输入队列</strong><small>开启后只提交一次“继续”，由原会话接收。若一直显示待桌面确认，请在 Codex 打开该会话。关闭后允许后台进程接管，执行期间可能无法在桌面输入。</small></span></label>
+<label class="desktop-option"><input id="desktop" type="checkbox"><span><strong>智能续跑</strong><small>已打开的会话优先交给桌面，空闲且无人占用时直接在后台继续。排队满 30 秒仍未接收，确认撤回后才转后台。关闭此项只用后台，执行期间可能暂时占用会话。</small></span></label>
 <section id="picker" hidden aria-labelledby="picker-title">
   <div class="row"><h2 id="picker-title">选择要接管的会话</h2><button class="link" id="dismiss">关闭</button></div>
   <p class="muted">选择只会查看状态。确认接管后，只有本轮因额度不足中断，才会在额度恢复后自动继续。</p>

@@ -13,6 +13,8 @@ const folder = mkdtempSync(join(tmpdir(),'magpie-codex-local-'))
 process.env.CODEX_HOME=folder
 const desktop=process.argv.includes('--desktop')
 const idle=process.argv.includes('--idle')
+const fallback=process.argv.includes('--fallback')
+const auto=process.argv.includes('--auto')
 let reject=true, count=0,continued=false
 const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
   if (!new URL(req.url).pathname.endsWith('/responses')) return new Response('not found',{status:404})
@@ -45,6 +47,7 @@ const api={now,locate:id=>locate(id,folder),provider:()=>routed(server.port,fold
     windows:[{name:'5 hours',remaining:reject && count>0 ? 0 : 80,resetsAt:new Date(reset+offset).toISOString()}]}],now())}
 // In desktop mode keep the original server alive, owning the failed turn.
 let releaseWriter,owner
+if(idle || fallback)api.writerFree=()=>false
 if(desktop)api.rpc=(file,onEvent,onClose)=>{
   const rpc=new Rpc(file,onEvent,onClose)
   if(!releaseWriter){
@@ -67,7 +70,7 @@ async function until(q,expected) {
 }
 try {
   const q=new Queue(store,server.port,api)
-  q.set(true,2,desktop||idle)
+  q.set(true,2,desktop||idle||fallback||auto)
   const messages=[]
   let mail
   if(process.argv.includes('--mail')){
@@ -94,6 +97,24 @@ try {
   reject=false;offset=3616000
   const reopened=new Queue(store,server.port,api)
   let submitted
+  if(fallback){
+    const pending=await until(reopened,'submitted')
+    while(reopened.live.size)await Bun.sleep(100)
+    assert.ok(pending.queuedId)
+    const probe=new Rpc(q.api.file())
+    try{
+      await probe.init()
+      const list=await probe.call('thread/queue/list',{threadId:first.thread,limit:5})
+      assert.equal(list.data.length,1)
+      assert.equal(list.data[0].input[0].text,'继续')
+      assert.equal(list.data[0].id,pending.queuedId)
+    }finally{probe.close()}
+    offset+=31000
+  }
+  if(auto){
+    await Bun.sleep(5500)
+    if(process.platform==='win32')assert.equal(reopened.api.writerFree(first.thread),true)
+  }
   if(desktop||idle){
     submitted=(await until(reopened,'submitted')).submissionId
     assert.ok(submitted)
@@ -123,6 +144,16 @@ try {
   assert.equal(snapshot(file).status,'done')
   assert.equal(first.thread,second.thread)
   assert.equal(second.attempts,1)
+  if(auto||fallback){
+    assert.equal(continued,true)
+    const check=new Rpc(q.api.file())
+    try{
+      await check.init()
+      const result=await check.call('thread/queue/list',{threadId:first.thread,limit:5})
+      assert.equal(result.data.length,0)
+    }finally{check.close()}
+    console.log('PASS | smart background continuation, empty desktop queue')
+  }
   if(desktop||idle){
     assert.equal(snapshot(file).userClientId,submitted)
     assert.equal(continued,true)
@@ -140,6 +171,6 @@ try {
   releaseWriter?.()
   store.close()
   server.stop(true)
-  await Bun.sleep(2200)
+  await Bun.sleep(5400)
   try {rmSync(folder,{recursive:true,force:true,maxRetries:3,retryDelay:200})} catch { console.log('Temporary mock files remain in',folder) }
 }
