@@ -1,4 +1,4 @@
-import {readFileSync} from 'node:fs'
+import {readFileSync,statSync} from 'node:fs'
 import {join} from 'node:path'
 import {randomBytes} from 'node:crypto'
 import {active} from './lib/runtime.mjs'
@@ -87,7 +87,11 @@ export default {id:'magpie-codex-resume', async server(input,options={}) {
       db=new Store(join(dir,'codex-resume'))
       // Bind before recovery so a second host cannot change the owner's jobs.
       server=serve(port)
-      const queue=active.current=new Queue(db,gp,{usage:join(dir,'usage.jsonl')})
+      // Check the switch file's timestamp only, never read login secrets.
+      const accountRevision=()=>{
+        try{return statSync(join(dir,'logins.json')).mtimeMs}catch{return null}
+      }
+      const queue=active.current=new Queue(db,gp,{usage:join(dir,'usage.jsonl'),accountRevision})
       globalThis[Symbol.for('magpie.codex.resume.v1')]=queue
       clearInterval(timer)
       const poll=()=>queue.tick().catch(()=>{queue.issue='本机队列检查失败，稍后重试'})

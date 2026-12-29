@@ -7,7 +7,8 @@ import {Store} from '../lib/store.mjs'
 import {Queue} from '../lib/queue.mjs'
 import {availableProjects} from '../lib/projects.mjs'
 import {rpcError} from '../lib/codex.mjs'
-import {quotaError,summarize,plan,released} from '../lib/quota.mjs'
+import {catalog,modelId} from '../lib/models.mjs'
+import {quotaError,summarize,plan,released,GRACE} from '../lib/quota.mjs'
 import {snapshot,routed,lastRouteLimited,locate} from '../lib/desktop.mjs'
 import {onRequest} from '../observe.hooks.mjs'
 import {active} from '../lib/runtime.mjs'
@@ -140,6 +141,53 @@ test('pending email instructions expire on settings changes, repeat receipts do 
   }finally{delete globalThis[key]}
 })
 
+test('catalog selects explicit gateway routes only, never credentials, auto routes or arbitrary endpoints',()=>{
+  const data=['a/b','a/b','z/m:2','not-qualified','auto/m','a/..','http://site','p/sk-abc','x/y\nq'].map(id=>({id}))
+  data.push({id:'p/none',tool_call:false},{id:'p/off',disabled:true},{id:'p/image',type:'image'})
+  expect(catalog({data})).toEqual(['a/b','z/m:2'])
+  expect(modelId('../fake')).toBeFalse()
+})
+test('explicit model waits for the writer, verifies the gateway again and never falls through to desktop input',async()=>{
+  globalThis[Symbol.for('magpie.codex.mail.v1')]={s:{replyScope:'test'},repliesOn:()=>true,desktopOn:()=>true}
+  for(const mode of ['ok','removed','wrong','offline','changed','codex']){
+    const f=fixture(),thread=randomUUID(),turn=randomUUID()
+    const model=mode==='codex'?'codex/new':'other/new'
+    f.cards=[];f.busy=true
+    f.threads.set(thread,{id:thread,main:true,cwd:f.path,turn,status:'done',provider:'openai',model:'old/model'})
+    f.q.api.models=async()=>[model]
+    const submit=()=>f.q.mailFollowup(thread,turn,'next','receipt','test',BASE+H,undefined,model)
+    expect(submit()).toBe('queued')
+    await f.tick()
+    expect(f.adds+f.sent.length).toBe(0)
+    if(mode==='codex'){expect(f.calls).toHaveLength(0);continue}
+    expect(f.q.mailStatus('receipt',thread,turn).state).toBe('busy')
+    f.setup();f.busy=false;f.now+=31000
+    f.q.api.models=async()=>{if(mode==='offline')throw Error('offline');return mode==='removed'?[]:[model]}
+    const rpc=f.q.api.rpc
+    f.q.api.rpc=(...args)=>{
+      const r=rpc(...args),call=r.call
+      r.call=async (method,p)=>{
+        if(method==='thread/resume'){
+          expect(p.model).toBe(model)
+          expect(p.modelProvider).toBeUndefined()
+          return {thread:{id:thread},modelProvider:'openai',model:mode==='wrong'?'old/model':model}
+        }
+        return call(method,p)
+      }
+      return r
+    }
+    if(mode==='changed')f.threads.get(thread).turn=randomUUID()
+    await f.tick();await f.tick()
+    expect(f.adds).toBe(0)
+    expect(f.sent.length).toBe(mode==='ok'?1:0)
+    if(mode==='ok'){
+      expect(f.sent[0].model).toBe(model)
+      expect(f.sent[0].input[0].text).toBe('next')
+      f.finish(thread,'failed')
+      expect(f.q.s.jobs[0].state).toBe('review')
+    }else expect(f.q.s.jobs[0].state).toBe(mode==='changed'?'skipped':mode==='offline'?'queued':'review')
+  }
+})
 test('writer lock defers email reply and survives restart, new turns and expiry prevent replay',async()=>{
   const key=Symbol.for('magpie.codex.mail.v1')
   globalThis[key]={s:{replyScope:'test'},repliesOn:()=>true}
@@ -486,8 +534,8 @@ test('stale, signed-out, disabled, erroneous or weekly-exhausted cards do not re
 test('ignores a phantom balance and resumes exactly once on a real window change',async()=>{
   const f=fixture(), id=f.add();f.q.set(true,2,false);await f.tick();await f.tick();expect(f.sent).toHaveLength(0)
   f.setup();await f.tick();expect(f.sent).toHaveLength(0)
-  f.now+=H+20000;f.cards=[card('locked',20,BASE+2*H,f.now)];await f.tick();expect(f.sent).toHaveLength(0)
-  f.cards.push(card('pool',80,f.now+5*H,f.now));f.q.nextPoll=0;await f.tick();expect(f.sent).toHaveLength(1)
+  f.now+=H+20000;f.cards=[card('locked',20,BASE+2*H,f.now),card('pool',0,BASE+H,BASE)];await f.tick();expect(f.sent).toHaveLength(0)
+  f.cards[1]=card('pool',80,f.now+5*H,f.now);f.q.nextPoll=0;await f.tick();expect(f.sent).toHaveLength(1)
   expect(f.sent[0].threadId).toBe(id);expect(f.sent[0].input[0].text).toContain('继续')
   await f.tick();f.finish(id);await f.tick();expect(f.q.s.jobs[0].state).toBe('done');expect(f.sent).toHaveLength(1)
 })
@@ -658,6 +706,79 @@ test('a failed quota fetch never grants an automatic retry',async()=>{
   const f=fixture();f.add();await f.tick();f.refresh()
   f.q.api.quota=async()=>{throw new Error('offline')};await f.tick()
   expect(f.sent).toHaveLength(0);expect(f.q.s.jobs[0].state).toBe('waiting');expect(f.q.issue).toBeTruthy()
+})
+function login(user,on,left,reset,at=BASE,active=false){
+  const {provider,...c}=card(user,left,reset,at)
+  return {...c,agent:'codex',on,active}
+}
+test('account switches are distinct from active login, only the earliest enabled window can trigger a retry',async()=>{
+  const f=fixture()
+  f.cards=[login('off',false,0,BASE+H),login('a',true,0,BASE+3*H,BASE,true),login('b',true,25,BASE+2*H)]
+  f.add();await f.tick()
+  expect(f.q.view().accounts).toHaveLength(2)
+  expect(f.q.view().jobs[0].next).toBe(BASE+2*H+GRACE)
+  f.now+=H+10000
+  f.cards=[login('off',false,100,f.now+5*H,f.now),login('a',true,0,BASE+3*H,f.now,true),login('b',true,25,BASE+2*H,f.now)]
+  await f.tick();expect(f.adds).toBe(0)
+  f.now=BASE+2*H+GRACE
+  f.cards=[login('a',true,0,BASE+3*H,f.now,true),login('b',true,100,f.now+5*H,f.now)]
+  await f.tick();await f.tick();expect(f.adds).toBe(1)
+})
+test('changing enabled accounts moves the deadline later or earlier, including across a restart',async()=>{
+  for(const earlier of [false,true]){
+    const f=fixture(),original=BASE+(earlier?3:1)*H,target=BASE+(earlier?1:3)*H
+    let revision=1
+    f.q.api.accountRevision=()=>revision
+    f.cards=[login('old',true,0,original),login('new',false,20,target)]
+    f.add();await f.tick()
+    expect(f.q.view().jobs[0].next).toBe(original+GRACE)
+    f.now+=3000;revision++
+    f.cards[0].on=false;f.cards[1].on=true
+    await f.tick();expect(f.q.view().jobs[0].next).toBe(target+GRACE)
+    f.setup()
+    f.now=BASE+H+GRACE-1
+    f.cards=[login('old',false,100,f.now+5*H,f.now),login('new',true,0,target,f.now)]
+    await f.tick();expect(f.adds).toBe(0)
+    f.now=target+GRACE
+    f.cards=[login('new',true,98,f.now+5*H,f.now)]
+    f.q.nextPoll=0;await f.tick();await f.tick();expect(f.adds).toBe(1)
+  }
+})
+test('all off clears the old plan; re-enabling the same account follows its latest five-hour reset',async()=>{
+  const f=fixture()
+  f.cards=[login('account',true,0,BASE+H)]
+  f.add();await f.tick()
+  f.now+=H+5000;f.cards=[login('account',false,100,f.now+5*H,f.now)]
+  await f.tick()
+  expect(f.q.s.jobs[0].barriers).toEqual([])
+  expect(f.q.view().jobs[0].next).toBeNull()
+  f.cards[0].on=true;f.q.nextPoll=0;await f.tick()
+  expect(f.adds).toBe(0)
+  expect(f.q.view().jobs[0].next).toBe(f.now+5*H+GRACE)
+})
+test('a change during Codex startup cancels the pending send and forces fresh switch checks',async()=>{
+  for(const desktop of [false,true]){
+    const f=fixture()
+    f.q.set(true,2,desktop)
+    let revision=1
+    f.q.api.accountRevision=()=>revision
+    f.add();await f.tick();f.refresh()
+    const rpc=f.q.api.rpc
+    f.q.api.rpc=(...args)=>({...rpc(...args),init:async()=>{revision++}})
+    await f.tick();expect(f.adds+f.sent.length).toBe(0)
+    expect(f.q.s.jobs[0].state).toBe('waiting')
+    f.cards=[login('other',true,100,f.now+H,f.now)]
+    await f.tick();expect(f.q.view().jobs[0].next).toBe(f.now+H+GRACE)
+  }
+})
+test('a changed reset on an enabled account replaces the original time before dispatch',async()=>{
+  const f=fixture();f.cards=[login('a',true,0,BASE+H)]
+  f.add();await f.tick();f.now+=90000
+  f.cards=[login('a',true,0,BASE+2*H,f.now)]
+  await f.tick()
+  expect(f.q.view().jobs[0].next).toBe(BASE+2*H+GRACE)
+  f.now=BASE+H+GRACE;f.cards=[login('a',true,20,BASE+2*H,f.now)]
+  await f.tick();expect(f.adds).toBe(0)
 })
 test('stop interrupts only the background turn, no requeue',async()=>{
   const f=fixture();f.q.newTask(f.path,'a');await f.tick();await f.q.cancel(f.q.s.jobs[0].id)

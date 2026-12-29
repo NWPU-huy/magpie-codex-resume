@@ -26,7 +26,9 @@ function render(s) {
   $('empty').textContent=s.empty??'—'
   $('pending').textContent=s.jobs.filter(j=>['waiting','queued','submitted'].includes(j.state)).length
   $('running').textContent=s.jobs.filter(j=>['running','starting','stopping'].includes(j.state)).length+' / '+s.parallel
-  $('read').textContent='更新于 '+date(s.at)+' · '+(s.ready??0)+' 个账号显示有余量'
+  const resets=s.accounts.filter(a=>a.valid && a.five?.reset>s.at).map(a=>a.five.reset)
+  $('read').textContent='更新于 '+date(s.at)+' · '+(s.ready??0)+' 个账号显示有余量'+
+    (resets.length?' · 最早五小时刷新 '+date(Math.min(...resets)):'')
   $('last').textContent=s.lastHook?'最近收到主会话请求 '+date(s.lastHook):'等待本机 Codex 请求'
   report(promptError || s.issue || (!s.codex?'未找到 Codex CLI，请检查安装路径。':!s.route?'请先在 Magpie 里连接 Codex。':!s.enabled?'已暂停自动发送，继续记录本机任务状态。':''))
   $('cards').replaceChildren(...s.accounts.map(({five,week,valid},i)=>{
